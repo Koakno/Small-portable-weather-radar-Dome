@@ -76,7 +76,7 @@ def build_fmcw_chirp(bandwidth_hz, duration_s, sample_rate_hz):
     return np.exp(1j * phase).astype(np.complex64), chirp_rate
 
 
-def dechirp_range_profile(tx_chirp, rx_samples, chirp_rate_hz_per_s, sample_rate_hz, max_range_km):
+def dechirp_range_profile(tx_chirp, rx_samples, chirp_rate_hz_per_s, sample_rate_hz, max_range_km, min_range_km=0.0):
     """
     Software stretch processing (deramping): mix RX against the complex
     conjugate of the known TX reference, then FFT. Each FFT bin maps
@@ -86,6 +86,12 @@ def dechirp_range_profile(tx_chirp, rx_samples, chirp_rate_hz_per_s, sample_rate
     NOTE on sign: for an up-chirp (frequency rising from -bw/2 to +bw/2)
     a positive round-trip delay produces a NEGATIVE beat frequency, not
     positive -- this tripped up the first version of this function.
+
+    min_range_km excludes the near-zero-beat-frequency bins, which is
+    where direct TX->RX leakage lands (~zero delay = ~zero beat
+    frequency) rather than any real target. Without this floor, leakage
+    shows up as a large-amplitude false return at range ~0 and competes
+    with genuine echoes -- see config.MIN_RANGE_KM.
     """
     n = min(len(tx_chirp), len(rx_samples))
     mixed = rx_samples[:n] * np.conj(tx_chirp[:n])
@@ -95,7 +101,7 @@ def dechirp_range_profile(tx_chirp, rx_samples, chirp_rate_hz_per_s, sample_rate
 
     ranges_m = -freqs * C / (2 * chirp_rate_hz_per_s)
 
-    valid = (ranges_m >= 0) & (ranges_m <= max_range_km * 1000)
+    valid = (ranges_m >= min_range_km * 1000) & (ranges_m <= max_range_km * 1000)
     return ranges_m[valid] / 1000.0, np.abs(spectrum[valid])   # (range_km array, strength array)
 
 
@@ -106,7 +112,6 @@ class RadarSDR:
         self.rx_stream = None
         self.connected = False
         self.sample_rate = 2e6  
-        self.pulse = None
         self.backend = None   # "pluto", "hackrf", or None (simulation)
 
         # FMCW state, only used when backend == "pluto"
@@ -157,6 +162,16 @@ class RadarSDR:
                 c["heading_deg"] = (new_bearing + 180 + np.random.uniform(-30, 30)) % 360
 
     def connect(self):
+        """
+        Tries Pluto first, then HackRF, then falls back to simulation.
+        Whichever one connects sets self.backend, and every other method
+        on this class (transmit_morse_id, get_range_profile) branches on
+        self.backend automatically. There's no user-facing "pick your
+        radar mode" step anywhere in this project. Pluto/AD9363 is the
+        only backend that transmits at all -- HackRF connects RX-only
+        (see _connect_hackrf's docstring for why), so it never shows up
+        in get_range_profile's ranging path, only in get_signal_power().
+        """
         if self._connect_pluto():
             return True
         if self._connect_hackrf():
@@ -206,6 +221,17 @@ class RadarSDR:
             return False
 
     def _connect_hackrf(self):
+        """
+        HackRF is receive-only here -- no TX stream, no pulse buffer,
+        nothing that keys the transmitter. See config.py's SDR section
+        for why: it's genuinely half-duplex, and the Morse-callsign-as-
+        pulse idea that would have made pulsed transmission possibly
+        legal turned out to be structurally impossible to reconcile
+        with 20 WPM's minimum dit length vs. real target round-trip
+        times. Kept around as an auxiliary receiver/signal monitor --
+        see get_signal_power() -- with zero transmit code path, so
+        there's zero legal exposure running it.
+        """
         if not HACKRF_AVAILABLE:
             return False
         try:
@@ -215,22 +241,15 @@ class RadarSDR:
 
             self.sample_rate = 2e6
             self.sdr = SoapySDR.Device({"driver": "hackrf"})
-            self.sdr.setSampleRate(SOAPY_SDR_TX, 0, self.sample_rate)
-            self.sdr.setFrequency(SOAPY_SDR_TX, 0, config.TX_FREQUENCY)
-            self.sdr.setGain(SOAPY_SDR_TX, 0, config.TX_GAIN)
-
             self.sdr.setSampleRate(SOAPY_SDR_RX, 0, self.sample_rate)
-            self.sdr.setFrequency(SOAPY_SDR_RX, 0, config.TX_FREQUENCY)
+            self.sdr.setFrequency(SOAPY_SDR_RX, 0, config.RX_FREQUENCY)
             self.sdr.setGain(SOAPY_SDR_RX, 0, config.RX_GAIN)
 
-            self.tx_stream = self.sdr.setupStream(SOAPY_SDR_TX, SOAPY_SDR_CF32)
             self.rx_stream = self.sdr.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
 
-            num_samples = int(self.sample_rate * config.PULSE_DURATION)
-            self.pulse = np.ones(num_samples, dtype=np.complex64)
             self.connected = True
             self.backend = "hackrf"
-            print("[SDR] HackRF Transceiver cleanly initialized.")
+            print("[SDR] HackRF connected in receive-only mode (no TX capability).")
             return True
         except Exception as e:
             print(f"[SDR] HackRF initialization failure: {e}")
@@ -247,8 +266,6 @@ class RadarSDR:
             return
         try:
             if self.backend == "hackrf":
-                if self.tx_stream is not None:
-                    self.sdr.closeStream(self.tx_stream)
                 if self.rx_stream is not None:
                     self.sdr.closeStream(self.rx_stream)
             elif self.backend == "pluto":
@@ -267,24 +284,16 @@ class RadarSDR:
             self.rx_stream = None
             self.sdr = None
 
-    def transmit_pulse(self):
-        # only meaningful for the hackrf pulse-then-listen path -- pluto's
-        # chirp is already transmitting continuously from connect() onward,
-        # there's no discrete "pulse" step in FMCW
-        if self.backend != "hackrf" or not self.connected:
-            return
-        try:
-            self.sdr.activateStream(self.tx_stream)
-            self.sdr.writeStream(self.tx_stream, [self.pulse], len(self.pulse))
-            self.sdr.deactivateStream(self.tx_stream)
-        except Exception:
-            pass
-
     def transmit_morse_id(self, callsign, wpm=18):
         """
         Keys the carrier on/off to CW-transmit the station call sign,
         required by 47 CFR 97.119 at least every 10 min while operating.
         No-op in simulation mode -- just logs what would have gone out.
+
+        HackRF has no TX code path at all in this project (see
+        _connect_hackrf's docstring), so there's nothing to ID for that
+        backend -- the identification requirement only applies while
+        transmitting, and this project never transmits from HackRF.
         """
         timing = morse_timing_ms(callsign, wpm)
         if not timing:
@@ -296,21 +305,7 @@ class RadarSDR:
 
         if self.backend == "pluto":
             self._transmit_morse_id_pluto(timing, callsign)
-        elif self.backend == "hackrf":
-            self._transmit_morse_id_hackrf(timing, callsign)
-
-    def _transmit_morse_id_hackrf(self, timing, callsign):
-        try:
-            self.sdr.activateStream(self.tx_stream)
-            for key_on_ms, key_off_ms in timing:
-                on_samples = int(self.sample_rate * (key_on_ms / 1000.0))
-                carrier = np.ones(on_samples, dtype=np.complex64)
-                self.sdr.writeStream(self.tx_stream, [carrier], on_samples)
-                time.sleep(key_off_ms / 1000.0)
-            self.sdr.deactivateStream(self.tx_stream)
-            print(f"[SDR] Station ID transmitted: {callsign}")
-        except Exception as e:
-            print(f"[SDR] Station ID transmission failed: {e}")
+        # no hackrf branch -- nothing to ID, it never transmits
 
     def _transmit_morse_id_pluto(self, timing, callsign):
         # UNVERIFIED AGAINST REAL HARDWARE. Stops the continuous chirp
@@ -367,8 +362,15 @@ class RadarSDR:
 
         if self.backend == "pluto":
             return self._get_range_profile_pluto()
-        elif self.backend == "hackrf":
-            return self._get_range_profile_hackrf()
+        # HackRF has no ranging capability at all here -- ranging needs a
+        # known TX timing reference (a self-transmitted pulse or chirp)
+        # to compute delay from, and HackRF never transmits in this
+        # project. Returning [] rather than fabricating range data from
+        # an untimed listen window, and rather than silently falling
+        # back to fake simulated storms while the UI still says a real
+        # SDR is connected -- both would be actively misleading about
+        # what a receive-only radio can and can't do. Use
+        # get_signal_power() for what HackRF is actually good for here.
         return []
 
     def _get_range_profile_pluto(self):
@@ -381,7 +383,7 @@ class RadarSDR:
 
             ranges_km, strength = dechirp_range_profile(
                 self._tx_chirp, rx_samples, self._chirp_rate,
-                self.sample_rate, config.MAX_RANGE_KM
+                self.sample_rate, config.MAX_RANGE_KM, config.MIN_RANGE_KM
             )
 
             # normalize strength to roughly 0-1 like the other backends,
@@ -392,29 +394,28 @@ class RadarSDR:
             print(f"[SDR] Pluto capture failed: {e}")
             return []
 
-    def _get_range_profile_hackrf(self):
+    def get_signal_power(self, capture_ms=10.0):
+        """
+        What HackRF is actually for in this project: a plain receive-
+        power reading over the RX_FREQUENCY band, no timing/ranging
+        implied. Useful for confirming the LNB signal chain is live
+        (something's actually reaching the SDR), general spectrum
+        monitoring, or as a diagnostic receiver alongside a separately-
+        transmitting Pluto -- not for producing a range profile.
+        Returns None if HackRF isn't the connected backend.
+        """
+        if self.backend != "hackrf" or not self.connected:
+            return None
         try:
-            max_range_time = (config.MAX_RANGE_KM * 2000) / 3e8
-            num_samples = int(self.sample_rate * max_range_time)
-
+            num_samples = int(self.sample_rate * (capture_ms / 1000.0))
             self.sdr.activateStream(self.rx_stream)
             buffer = np.zeros(num_samples, dtype=np.complex64)
             sr = self.sdr.readStream(self.rx_stream, [buffer], num_samples, timeoutUs=1_000_000)
             self.sdr.deactivateStream(self.rx_stream)
 
-            if sr.ret <= 0: return []
-
-            km_per_sample = 3e8 / (2 * self.sample_rate * 1000)
-            ranges = []
-            bin_size = max(1, int(1.0 / km_per_sample))
-
-            for i in range(0, sr.ret, bin_size):
-                bin_samples = buffer[i:i + bin_size]
-                if len(bin_samples) == 0: break
-                power = float(np.mean(np.abs(bin_samples) ** 2))
-                range_km = (i / self.sample_rate) * 3e8 / 2000
-                if range_km <= config.MAX_RANGE_KM:
-                    ranges.append((range_km, power))
-            return ranges
-        except Exception:
-            return []
+            if sr.ret <= 0:
+                return 0.0
+            return float(np.mean(np.abs(buffer[:sr.ret]) ** 2))
+        except Exception as e:
+            print(f"[SDR] HackRF signal capture failed: {e}")
+            return None

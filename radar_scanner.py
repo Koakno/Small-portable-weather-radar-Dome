@@ -88,6 +88,11 @@ class RadarScanner(threading.Thread):
             "speed_mph":             0.0,
             "scan_mode":             "scan",    # "scan" or "transit"
 
+            # only populated when backend == "hackrf" -- see
+            # sdr.py's get_signal_power() docstring. None on every
+            # other backend, since it's not a ranging measurement.
+            "aux_rx_power": None,
+
             # storm cell tracking / cone of uncertainty across sweeps
             "storm_track": {
                 "heading_deg":        None,
@@ -359,6 +364,13 @@ class RadarScanner(threading.Thread):
 
             self.maybe_transmit_id()
 
+            # HackRF is RX-only here -- this is the diagnostic reading
+            # it's actually for (see sdr.py's get_signal_power()), not
+            # a ranging measurement. No-op / stays None on every other
+            # backend.
+            if self.sdr.backend == "hackrf":
+                self.state["aux_rx_power"] = self.sdr.get_signal_power()
+
             # transit mode -- lock dish forward while moving
             if self.gps.is_moving():
                 self.state["scan_mode"] = "transit"
@@ -369,7 +381,6 @@ class RadarScanner(threading.Thread):
                     )
                 self.state["current_azimuth"] = config.TRANSIT_MODE_AZIMUTH
 
-                self.sdr.transmit_pulse()
                 profile = self.sdr.get_range_profile(config.TRANSIT_MODE_AZIMUTH)
                 forward_returns = []
                 for range_km, raw_power in profile:
@@ -429,7 +440,6 @@ class RadarScanner(threading.Thread):
                 if not confirmed:
                     unconfirmed_count += 1
 
-                self.sdr.transmit_pulse()
                 profile = self.sdr.get_range_profile(azimuth)
 
                 history_buffer = deque(

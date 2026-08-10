@@ -19,6 +19,7 @@ import time
 import webbrowser
 from radar_scanner import RadarScanner
 from app import init_web_server
+from noaa_wx import NOAAWeatherRadio
 import config
 
 
@@ -172,8 +173,15 @@ def main():
     )
     scanner.start()
 
+    # NOAA Weather Radio -- separate hardware, separate thread, entirely
+    # optional. Only actually connects if config.NOAA_ENABLED is True;
+    # otherwise this just starts and immediately returns (see
+    # noaa_wx.py's run()). Never blocks the radar from coming up.
+    noaa = NOAAWeatherRadio()
+    noaa.start()
+
     # Initialize web server
-    app = init_web_server(scanner)
+    app = init_web_server(scanner, noaa)
 
     # Auto-open browser (skip if no display available, e.g. Pi headless)
     time.sleep(1.0)
@@ -201,6 +209,8 @@ def main():
         print("  [Core] Stopping scanner and closing hardware connections...")
         scanner.running = False
         scanner.join(timeout=2.0)
+        noaa.stop()
+        noaa.join(timeout=2.0)
         print("  [Core] System shut down cleanly.")
         print()
 

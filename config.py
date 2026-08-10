@@ -11,8 +11,16 @@ GPS_BAUD = 9600
 USE_GPS = True                  # False = skip GPS, use manual lat/lon below
 
 # SDR
-TX_FREQUENCY = 850_000_000
-TX_GAIN = 20
+# HackRF is receive-only in this project (see sdr.py's connect() and
+# RX_FREQUENCY below for why -- it's genuinely half-duplex and the
+# Morse-callsign-as-radar-pulse idea we spent a long time on turned out
+# to be a legal and physical dead end: 20 WPM's minimum dit length is
+# ~300x longer than the round-trip time to any real target, so there's
+# no way to make it both compliant and useful for ranging). It's kept
+# around purely as an auxiliary receiver/signal monitor -- see
+# RadarSDR.get_signal_power() in sdr.py. Pluto/AD9363 is the only
+# actively-transmitting backend.
+RX_FREQUENCY = 850_000_000
 RX_GAIN = 30
 
 # Scan
@@ -23,8 +31,28 @@ AZIMUTH_STEP = 2
 TARGET_SWEEP_SECONDS = 20.0
 DWELL_TIME = TARGET_SWEEP_SECONDS / (360 / AZIMUTH_STEP)
 
-PULSE_DURATION = 0.000009       # 9us
-MAX_RANGE_KM = 20
+# Realistic ground-level ceiling for the stock LNB/dish, not the
+# theoretical free-space max. At ground level you're fighting Earth
+# curvature, terrain/foliage clutter, and the stock LNB's noise figure
+# and gain -- 40-60 km numbers assume ideal line-of-sight and a strong
+# reflector. 30 km is a more honest expectation for stock hardware;
+# a higher-gain LNB or an amplifier stage will genuinely extend this,
+# so treat it as a starting point to tune against your own returns,
+# not a hard physical limit.
+MAX_RANGE_KM = 30
+
+# Minimum range the dechirp will report a return for. Anything closer
+# than this is discarded -- this matters specifically because direct
+# TX->RX leakage (LNB cross-pol leakage, cable coupling, whatever the
+# real source ends up being) shows up in the dechirped spectrum at
+# ~zero beat frequency, i.e. range ~0 km, and without a floor it sits
+# in the range profile as a large-amplitude false return competing
+# with real echoes. Default assumes you don't need returns inside
+# 300m of the dish; raise it if leakage is still showing up as a
+# near-range false target after you've got dual-polarization TX/RX
+# running.
+MIN_RANGE_KM = 0.3
+
 SCAN_START_DEG = 0
 SCAN_END_DEG = 360
 
@@ -58,10 +86,40 @@ FMCW_TX_INJECT_HZ = LNB_LO_HZ - FMCW_TARGET_FREQ_HZ   # what actually gets sent 
 
 FMCW_CHIRP_BANDWIDTH_HZ = 10_000_000   # <= ~20MHz, the AD9363's real RF bandwidth ceiling
 FMCW_SAMPLE_RATE_HZ     = 15_000_000   # must exceed bandwidth; verify actual sustained rate on real hardware
-FMCW_CHIRP_DURATION_S   = 0.001        # 1ms, ~7.5x margin over the 133us round trip to MAX_RANGE_KM
+FMCW_CHIRP_DURATION_S   = 0.001        # 1ms, 5x margin over the 200us round trip to MAX_RANGE_KM
 FMCW_CHIRPS_PER_BURST   = 32           # for Doppler processing later, unused by range-only mode
 PLUTO_URI = "ip:192.168.2.1"           # default Pluto/Zynq network address, change to match your setup
 
 # Web server
 WEB_HOST = "0.0.0.0"            # needed for cloudflare tunnel / LAN access
 WEB_PORT = 5000
+
+# NOAA Weather Radio / SAME alert decoding -- entirely independent of the
+# radar's Pluto SDR (see noaa_wx.py docstring for why: the AD9363's two
+# RX channels share one LO, so they can't be tuned to different
+# frequencies at once -- this needs its own separate RX-only SDR).
+#
+# NOAA_ENABLED = False by default so a missing/unplugged second SDR
+# never blocks the radar from starting -- run.py only starts this
+# thread if it's True.
+NOAA_ENABLED = False
+NOAA_FREQ_HZ = 162_400_000       # NWR channels run 162.400-162.550 MHz;
+                                  # confirm your nearest transmitter's
+                                  # exact frequency at weather.gov/nwr
+NOAA_COUNTY_FIPS = ["18053"]     # SAME location codes to alert on, as
+                                  # strings; 18053 = Grant County, IN.
+                                  # Full FIPS list: weather.gov/nwr/coverage
+                                  # Leave as [] to surface every alert
+                                  # the receiver hears, unfiltered.
+
+# The actual capture command, as an argv list, piped into multimon-ng's
+# SAME/EAS decoder. Default targets any RTL2832U-based dongle via
+# rtl_fm (the near-universal cheap RX-only SDR). To use a different
+# receiver, replace this with whatever command line gets *that*
+# hardware demodulating wideband FM to raw signed 16-bit audio on
+# stdout -- nothing else in noaa_wx.py needs to change.
+NOAA_CAPTURE_CMD = [
+    "rtl_fm", "-f", str(NOAA_FREQ_HZ), "-M", "fm", "-s", "22050", "-"
+]
+NOAA_DEVICE_INDEX = 0            # rtl_fm -d index, only used if you have
+                                  # more than one RTL-SDR plugged in

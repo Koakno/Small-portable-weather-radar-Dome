@@ -14,7 +14,7 @@ I got close enough to a tornado once that NEXRAD flat out didn't have it — not
 
 Professional mobile Doppler radar trucks (DOW — Doppler on Wheels) do something similar. They cost $500,000+. This is built from salvage and hobbyist SDR gear.
 
-**Status note:** the active-transmit side of this project is still not something I'd call settled — see [Licensing](#licensing) for where that actually stands right now, including real pushback the reasoning has gotten. Software-side, this now supports two independent radar timing modes (pulsed and FMCW — see [SDR Hardware](#sdr-hardware)), chosen automatically based on connected hardware. **I have not gotten a licensed authority to sign off on either transmit scheme.** Receive-only operation and the simulation mode remain the zero-risk way to run this today.
+**Status note:** the active-transmit side of this project is still not fully settled — see [Licensing](#licensing) for where that actually stands. Pluto/AD9363 is the only backend that transmits (continuous FMCW — see [Only Pluto Actually Transmits](#only-pluto-actually-transmits)); HackRF is supported as a receive-only auxiliary device with no transmit code path at all, so it carries no transmit-related legal exposure. **I have not gotten a licensed authority to sign off on the FMCW/SS classification.** Receive-only operation and the simulation mode remain the zero-risk way to run this today.
 
 ---
 
@@ -46,14 +46,15 @@ TX injection frequency math:
   Inject 850 MHz -> dish radiates 10.4 GHz
 ```
 
-### Two Radar Timing Modes, Chosen Automatically By Your Hardware
+### Only Pluto Actually Transmits
 
-This isn't a setting you pick. `sdr.py` tries to connect to a Pluto/AD9363 board first, then a HackRF, and whichever one it finds determines the timing model — because the two boards are physically different in a way that makes one mode correct for each:
+This project went through a real back-and-forth on whether HackRF could run a legally-defensible pulsed mode — specifically, an idea where the radar pulse itself *was* the Morse-coded station callsign, so the required identification and the ranging pulse would be the same transmission. It doesn't work, for a reason that turned out to be a hard physical/regulatory contradiction rather than an engineering problem to solve: §97.119(b)(1) caps CW identification speed at 20 WPM, which puts a *minimum* legal dit length around 60ms. Round-trip time to a real target at these ranges is on the order of 200 *microseconds* — roughly 300x shorter than the shortest dit you're legally allowed to send. HackRF is also half-duplex (one shared RF front end), so it's completely deaf for the full length of every dit it transmits. There's no rotation speed, no re-timing, no clever slicing of the callsign that resolves this — the regulation and the physics pull in opposite directions no matter how you arrange it.
 
-- **HackRF (half-duplex)** — one shared RF front end, physically cannot transmit and receive at the same instant. The software uses **pulsed** timing: transmit a short pulse, stop, listen for the return, repeat. This is the only mode that makes sense on this hardware.
-- **Pluto/AD9363 (full-duplex)** — independent TX and RX chains, genuinely can transmit and receive simultaneously. The software runs a continuous **FMCW** chirp and dechirps the return in software (`build_fmcw_chirp` / `dechirp_range_profile` in `sdr.py`).
+So **Pluto/AD9363 is the only backend that transmits anything in this project.** It runs a continuous FMCW chirp (full-duplex, so it can transmit and listen at the same time) and dechirps the return in software (`build_fmcw_chirp` / `dechirp_range_profile` in `sdr.py`).
 
-If neither board is found, everything falls back to simulation mode. There's no menu, no config flag to flip — `RadarSDR.connect()` figures out what's plugged in and every other method (`transmit_pulse`, `transmit_morse_id`, `get_range_profile`) branches on `self.backend` from there. One codebase, hardware picks the mode.
+**HackRF is kept as a receive-only auxiliary device** — there is no TX code path for it anywhere in `sdr.py`, so there's no transmit-related legal exposure running it at all. It's useful for confirming the LNB signal chain is actually live (`RadarSDR.get_signal_power()`), general spectrum monitoring, or as a second receiver alongside a separately-transmitting Pluto. It does not, and structurally cannot, produce ranged returns on its own — ranging needs a known TX timing reference to measure delay against, and HackRF never transmits here. `get_range_profile()` returns an empty list for the HackRF backend rather than fabricating range data from an untimed listen window, or silently falling back to fake simulated storms while the UI still claims a real SDR is connected — both would be actively misleading about what a receive-only radio can and can't do.
+
+If neither board is found, everything falls back to simulation mode. There's no menu, no config flag to flip — `RadarSDR.connect()` figures out what's plugged in.
 
 ### Signal Chain (as designed)
 
@@ -63,6 +64,7 @@ SDR TX port (850 MHz)
         -> MAIN F port on dome
             -> LNB upconverts to 10.4 GHz
                 -> dish radiates into sky
+
                     -> rain/hail/debris returns echo
                 -> dish captures echo
             -> LNB downconverts to 850 MHz
@@ -122,10 +124,10 @@ Baud rate: 57600, 8N1
 
 ## SDR Hardware
 
-**Both HackRF One and Pluto/AD9363 (Zynq7020, libiio/pyadi-iio) are supported, auto-detected in that order at startup.** See [Two Radar Timing Modes](#two-radar-timing-modes-chosen-automatically-by-your-hardware) above for why each board gets a different timing model rather than a shared one.
+**Pluto/AD9363 (Zynq7020, libiio/pyadi-iio) is required for actual radar operation — it's the only backend that transmits.** HackRF One is optional and receive-only; see [Only Pluto Actually Transmits](#only-pluto-actually-transmits) above for why.
 
-- **HackRF One**, via SoapySDR — the more common/cheaper entry point, pulsed mode.
-- **Pluto/AD9363**, via libiio — full-duplex, continuous FMCW mode. Also works cleanly from Android/Termux over Ethernet without USB permission headaches. The Pluto backend is newer and less field-tested than the HackRF path — treat it as needing real-hardware verification before you trust it (see the `UNVERIFIED AGAINST REAL HARDWARE` notes in `sdr.py`).
+- **Pluto/AD9363**, via libiio — full-duplex, continuous FMCW mode. Also works cleanly from Android/Termux over Ethernet without USB permission headaches. This backend is newer and less field-tested than the original HackRF path was — treat it as needing real-hardware verification before you trust it (see the `UNVERIFIED AGAINST REAL HARDWARE` notes in `sdr.py`).
+- **HackRF One**, via SoapySDR — receive-only, auxiliary. No TX code path exists for it at all. `RadarSDR.get_signal_power()` gives you a raw receive-power reading (confirming the LNB chain is live, general spectrum monitoring), not ranged returns — it can't produce those without transmitting.
 
 If no SDR is detected at all (or you just want to evaluate the software), everything falls back to simulation mode automatically — synthetic storm cells that drift and behave like the standalone HTML demo above, so the rest of the stack (alerts, tracking, display) is fully testable without any RF hardware.
 
@@ -133,19 +135,20 @@ If no SDR is detected at all (or you just want to evaluate the software), everyt
 
 The HackRF has two SMA connectors, and people commonly misidentify them:
 
-- **ANT** — the radar RF connection. Handles both TX and RX internally.
+- **ANT** — the RX connection used by `get_signal_power()`.
 - **CLKOUT** — a 10 MHz reference clock output only. Not an RF signal port.
 
 ---
 
 ## Shopping List
 
+
 ### Essential
 
 | Item | Notes | Price |
 |---|---|---|
 | Winegard Carryout Anser GM-5000 | Salvage yards, RV surplus, Facebook Marketplace | $5-40 |
-| HackRF One **or** Pluto/AD9363 (Zynq7020) | Either is supported and auto-detected; see [SDR Hardware](#sdr-hardware) for which mode you get | ~$300 / varies |
+| HackRF One **or** Pluto/AD9363 (Zynq7020) | Pluto required for actual radar transmission; HackRF works but is receive-only auxiliary. See [SDR Hardware](#sdr-hardware). | ~$300 / varies |
 | F-to-SMA adapters (x2) | Female F to Male SMA | ~$10 |
 | DTECH RS232-to-RS485 converter | Specifically DTECH brand | ~$12 |
 | RJ-25 6-pin phone cord | Must be 6-conductor, NOT standard RJ-11 | ~$5 |
@@ -180,8 +183,9 @@ portable_radar/
 |-- app.py                        Flask web server, /api/telemetry endpoint
 |-- radar_scanner.py              Main scan loop thread, alerts, storm tracking
 |-- motor.py                      RS-485 motor control, paced sweep, position verify
-|-- sdr.py                        HackRF (pulsed) + Pluto (FMCW) backends, auto-detected, + simulation fallback
+|-- sdr.py                        Pluto (FMCW, transmitting) + HackRF (receive-only aux) backends, auto-detected, + simulation fallback
 |-- gps.py                        NMEA GPS parser (with checksum validation), speed detection, transit mode
+|-- noaa_wx.py                    NOAA Weather Radio SAME alert decoder, own RX-only hardware, optional (NOAA_ENABLED in config.py)
 |-- simplify_maps.py              One-time GeoJSON optimization (run once before first use)
 |-- portable_radar_simulator.html No-hardware standalone browser demo (see above)
 |-- static/
@@ -265,7 +269,7 @@ On startup you'll be prompted for the current dish elevation (this dome has no e
        Azimuth correction: -4.0 deg applied to all returns
 ```
 
-The software applies an automatic azimuth correction to compensate for the offset dish geometry coupling elevation into azimuth. It will also print which SDR backend it found (Pluto/HackRF/simulation) — that's the only indication of which radar timing mode you're running, there's nothing to configure. Open your browser to `http://localhost:5000`.
+The software applies an automatic azimuth correction to compensate for the offset dish geometry coupling elevation into azimuth. It will also print which SDR backend it found (Pluto/HackRF/simulation) — only Pluto actually transmits and ranges; HackRF connects receive-only. Open your browser to `http://localhost:5000`.
 
 ---
 
@@ -343,23 +347,24 @@ The dome mounts to a roof rack via its standard base. Orient so the MAIN/SEC F c
 
 ## Licensing
 
-**Read this section before building the TX side of this project. None of this is legal advice — I'm not an attorney, and this is genuinely unresolved. Verify independently before you transmit.**
+**Read this section before building the TX side of this project. None of this is legal advice — I'm not an attorney. Verify independently before you transmit.**
 
 Transmitting on the 3 cm amateur band (10.0-10.5 GHz) requires a Technician class amateur radio license at minimum. Holding a license is not the whole story, though — **the emission type matters.**
 
-Per 47 CFR 97.305(c)(6)(ii), the 3 cm band authorizes: MCW, phone, image, RTTY, data, SS (spread spectrum), and test emissions. Plain pulse is not on that list for this band — compare that to the neighboring 5 cm and 1.2 cm bands, which do explicitly authorize pulse. That's the reason the original as-documented pulsed design isn't something to just key up and transmit.
+Per 47 CFR 97.305(c)(6)(ii), the 3 cm band authorizes: MCW, phone, image, RTTY, data, SS (spread spectrum), and test emissions. Plain pulse is not on that list for this band — compare that to the neighboring 5 cm and 1.2 cm bands, which do explicitly authorize pulse. That's why this project doesn't transmit plain pulse at all anymore.
 
-Two directions are on the table right now, and I haven't committed to either one — both need real scrutiny before they're anything more than a hypothesis:
+**FMCW / chirp (the `sdr.py` Pluto backend, the only backend that transmits).** A swept-frequency chirp plausibly reads as SS (spread spectrum) or data, both explicitly authorized on this band. This is the path the project actually uses — "plausibly reads as" isn't the same as confirmed, so verify your specific waveform with your local club's microwave/EME people, ARRL's Technical/Regulatory staff, or a communications attorney before you key up.
 
-**FMCW / chirp (the `sdr.py` Pluto backend).** A swept-frequency chirp plausibly reads as SS (spread spectrum) or data, both explicitly authorized on this band. This is the more conventional-looking path of the two, and it's what the Pluto backend implements — but "plausibly reads as" isn't the same as confirmed.
+**The idea of encoding the pulse itself as the Morse-coded station callsign (a possible path for the old HackRF pulsed design) turned out to be a dead end, on two separate grounds:**
 
-**A pulsed transmission where the pulse itself is the Morse-coded station callsign (the HackRF backend's direction).** The idea: §97.3(a)(9) defines a beacon as a station transmitting for the purpose of observation of propagation and reception or other related experimental activities, and §97.203(d) permits automatically-controlled beacon operation on bands shorter than 33 cm, which 10.4 GHz qualifies for. Precipitation backscatter is a propagation phenomenon, so the argument is that framing the transmission as a beacon studying backscatter — rather than as a radiolocation service — is a real category that exists in amateur radio, structurally similar to how meteor-scatter forward-scatter work already operates.
+- *Regulatory:* even if the beacon-purpose argument (§97.3(a)(9) / §97.203(d), framing the transmission as observing propagation/backscatter rather than as radiolocation) has merit, wrapping a legally-required Morse ID around a signal whose underlying function is still radiolocation may not change how the FCC classifies the transmission. This was never resolved either way.
+- *Physical, independent of the legal question:* §97.119(b)(1) caps CW identification speed at 20 WPM, which sets a hard minimum dit length around 60ms. Round-trip time to a real target at these ranges is on the order of 200 *microseconds* — about 300x shorter than the shortest dit you're legally allowed to send, and HackRF (half-duplex) is completely deaf for the full length of every dit it transmits. No rotation speed, re-timing, or slicing of the callsign resolves this; the legal speed floor and the physical timing requirement pull in opposite directions no matter how it's arranged.
 
-I want to be direct about where this actually stands: when this reasoning has been run past outside technical review, it's gotten real pushback — the counterargument being that wrapping a legally-required Morse ID around a signal whose underlying purpose is still radiolocation doesn't change what the FCC would classify the transmission as. I don't currently know which read is correct, and I'm not going to present the beacon argument as settled just because it's an interesting theory. **I'm not committing to this direction for now.** If you're planning to actually transmit under either scheme, verify your specific waveform and framing with your local club's microwave/EME people, ARRL's Technical/Regulatory staff, or a communications attorney before you key up — don't take my word, or this README's, for it.
+Because of the second point specifically, **this isn't a "someday, if the legal question resolves favorably" feature** — it doesn't become viable no matter how the regulatory question is eventually answered. HackRF's transmit code has been removed from this project entirely as a result; see [Only Pluto Actually Transmits](#only-pluto-actually-transmits). HackRF remains supported as a receive-only auxiliary device, which carries no transmit-related legal exposure at all.
 
-Until one of these is actually confirmed:
+Until the FMCW/SS classification is confirmed:
 
-- **Receive-only operation** (using an RTL-SDR or similar, no TX at all) sidesteps this issue entirely and is a reasonable way to experiment with the signal chain and software today.
+- **Receive-only operation** (HackRF's role in this project now, or an RTL-SDR/similar) sidesteps the transmit question entirely and is a reasonable way to experiment with the signal chain and software today.
 - **The simulation mode / standalone HTML demo** requires no transmission and no license at all — it's the safest way to evaluate the software right now.
 
 General ham licensing background, if you're starting from zero:
