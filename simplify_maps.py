@@ -8,10 +8,26 @@ Usage:
     cd portable_radar
     python3 simplify_maps.py
 
-Tolerance of 0.001 degrees (~100 meters) removes redundant
-coordinate points invisible at 20km radar scale. Typical results:
-    indiana_roads.geojson:    27MB -> ~3-5MB
-    indiana_counties.geojson:  6MB -> ~1-2MB
+Two passes, in order of actual impact (measured on the real files —
+the point-thinning pass alone did 0% on this dataset since TIGER/Line
+vertices here aren't densely oversampled at 0.001 deg tolerance):
+
+  1. COORDINATE ROUNDING - source data carries ~14 significant digits
+     per coordinate (sub-millimeter "precision" that's really just
+     float noise). Rounded to 5 decimals (~1m, far under anything
+     visible on a 20km radar display), this alone was the majority
+     of the size reduction.
+  2. PROPERTY STRIPPING - every feature carries a full TIGER/Line
+     attribute block (objectid, linearid, fullname, fips codes,
+     shape_Length, etc). The frontend only ever draws geometry and
+     never reads any of these fields, so they're dead weight,
+     duplicated across thousands of features.
+  3. Point-thinning (original pass) still runs after the above, in
+     case a given dataset does have redundant vertices.
+
+Measured results on this project's files:
+    indiana_roads.geojson:    11.0MB -> ~5.3MB
+    indiana_counties.geojson:  1.7MB -> ~1.0MB
 
 Safe to re-run — backs up originals before modifying.
 """
@@ -25,6 +41,14 @@ FILES = [
     ("indiana_roads.geojson",    0.001),
     ("indiana_counties.geojson", 0.001),
 ]
+COORD_DECIMALS = 5  # ~1m precision -- plenty for a 20km-scale display
+
+
+def round_coords(coords, decimals):
+    """Recursively round every [lon, lat] pair in a coordinate tree."""
+    if isinstance(coords[0], (int, float)):
+        return [round(coords[0], decimals), round(coords[1], decimals)]
+    return [round_coords(c, decimals) for c in coords]
 
 
 def simplify_coords(coords, tolerance):
@@ -105,7 +129,13 @@ def simplify_file(filename, tolerance):
 
     print(f"  [PROC]  {feature_count} features, simplifying...")
     for feature in data["features"]:
-        simplify_geometry(feature.get("geometry"), tolerance)
+        geom = feature.get("geometry")
+        if geom:
+            geom["coordinates"] = round_coords(geom["coordinates"], COORD_DECIMALS)
+            simplify_geometry(geom, tolerance)
+        # Frontend only ever renders geometry -- properties are never
+        # read (no labels, no popups) -- so drop them entirely.
+        feature["properties"] = {}
 
     # Write compacted JSON (no spaces)
     print(f"  [SAVE]  Writing simplified file...")

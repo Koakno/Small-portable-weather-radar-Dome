@@ -130,6 +130,13 @@ class RadarScanner(threading.Thread):
         self.ALERT_CONFIRM_SWEEPS = 2
         self.ALERT_COOLDOWN_SEC   = 30.0
 
+        # rotation/couplet detection state -- see check_rotation() and
+        # config.DOPPLER_ENABLED. Compares each azimuth's per-range
+        # velocity against the immediately preceding azimuth's, so we
+        # only need to remember one azimuth back at a time.
+        self._prev_doppler_by_range = None   # {range_km: velocity_mps} or None
+        self._rotation_candidates = []       # collected across one sweep, drained by process_alerts
+
     def apply_az_correction(self, raw_azimuth):
         # offset dish geometry couples elevation into azimuth --
         # this backs that out so logged returns are true compass bearing
@@ -222,8 +229,80 @@ class RadarScanner(threading.Thread):
             "projection":          projection
         }
 
+    def check_rotation(self, azimuth, ranges_km, velocity_mps, strength):
+        """
+        Compares this azimuth's per-range velocity against the
+        immediately preceding azimuth's, looking for a couplet: a
+        sharp opposite-sign velocity swing between adjacent beam
+        positions at the same range. That's the actual signature a
+        real single-beam Doppler radar (NEXRAD, DOW) uses to flag
+        rotation -- not a snapshot within one beam, but a comparison
+        across the mechanical scan as it sweeps past a rotating column.
+
+        Skips any range bin where either azimuth's velocity is nan
+        (no real return there -- see dechirp_range_doppler's
+        docstring for why that must never be treated as a genuine
+        zero-velocity reading).
+
+        Populates self._rotation_candidates, which process_alerts()
+        drains and feeds through the same debounce pipeline as every
+        other alert type.
+        """
+        current_by_range = dict(zip(ranges_km.tolist(), velocity_mps.tolist()))
+
+        if self._prev_doppler_by_range is not None:
+            for range_km, v_curr in current_by_range.items():
+                if math.isnan(v_curr):
+                    continue
+                v_prev = self._prev_doppler_by_range.get(range_km)
+                if v_prev is None or math.isnan(v_prev):
+                    continue
+
+                shear = v_curr - v_prev
+                same_sign = (v_curr > 0) == (v_prev > 0)
+                if abs(shear) >= config.DOPPLER_COUPLET_THRESHOLD_MPS and not same_sign:
+                    # sense: the direction of the sign transition as azimuth
+                    # increases. This is a real, well-defined quantity, but
+                    # DON'T read it as "cyclonic" or "anticyclonic" -- that
+                    # mapping depends on the sign convention in
+                    # dechirp_range_doppler, which is explicitly flagged
+                    # there as unverified against real hardware. "cw"/"ccw"
+                    # here just means the two arrows drawn on the display
+                    # curl consistently with what the beam actually saw,
+                    # nothing more.
+                    sense = "cw" if v_prev < 0 else "ccw"
+                    self._rotation_candidates.append({
+                        "type":  "ROTATION",
+                        "msg":   f"Velocity couplet: {v_prev:+.0f}/{v_curr:+.0f} m/s "
+                                 f"across {config.AZIMUTH_STEP}\u00b0 -- possible rotation",
+                        "range": f"{range_km:.1f} km",
+                        "az":    f"{azimuth}\u00b0",
+                        "rotation_sense": sense,
+                        "_shear_mps": abs(shear),   # internal use only, for
+                                                     # picking the strongest
+                                                     # candidate in process_alerts;
+                                                     # not meant for display
+                    })
+
+        self._prev_doppler_by_range = current_by_range
+
     def process_alerts(self, returns):
         alerts = []
+
+        # rotation candidates accumulated across this sweep by
+        # check_rotation() -- collapsed to at most one per sweep before
+        # debouncing. A rotating cell can trigger the couplet check on
+        # several consecutive azimuth crossings within a single sweep,
+        # and _debounce_alerts' "streak" counts occurrences per call,
+        # not per sweep -- without collapsing here, multiple crossings
+        # in one sweep could satisfy the 2-consecutive-SWEEPS threshold
+        # from a single sweep alone, defeating the point of debouncing.
+        if self._rotation_candidates:
+            strongest = max(self._rotation_candidates, key=lambda a: a["_shear_mps"])
+            strongest = {k: v for k, v in strongest.items() if k != "_shear_mps"}
+            alerts.append(strongest)
+        self._rotation_candidates = []
+
         strong_returns  = [r for r in returns if r[2] > 0.5]
         extreme_returns = [r for r in returns if r[2] > 0.75]
 
@@ -403,6 +482,14 @@ class RadarScanner(threading.Thread):
             self.state["scan_mode"] = "scan"
             unconfirmed_count = 0
 
+            # reset rotation-couplet comparison state at the start of each
+            # sweep -- comparing the last azimuth of the previous sweep
+            # against the first azimuth of this one would span a full
+            # sweep's worth of real time (~20s), long enough for a storm
+            # to have moved meaningfully, which would make the "adjacent
+            # beam position" assumption behind couplet detection invalid
+            self._prev_doppler_by_range = None
+
             # alternate direction each sweep so it's always scanning,
             # never idling on a return slew
             if self.sweep_direction == 1:
@@ -441,6 +528,17 @@ class RadarScanner(threading.Thread):
                     unconfirmed_count += 1
 
                 profile = self.sdr.get_range_profile(azimuth)
+
+                # rotation/velocity burst -- opt-in, see config.DOPPLER_ENABLED.
+                # Runs in addition to the normal reflectivity capture above,
+                # not instead of it. Works in simulation mode too (backend
+                # is None then) -- get_range_doppler_profile() falls back to
+                # _simulate_range_doppler() the same way get_range_profile()
+                # already falls back to simulated storm cells.
+                if config.DOPPLER_ENABLED and self.sdr.backend in ("pluto", None):
+                    d_ranges, d_strength, d_velocity = self.sdr.get_range_doppler_profile(azimuth)
+                    if len(d_ranges) > 0:
+                        self.check_rotation(corrected_az, d_ranges, d_velocity, d_strength)
 
                 history_buffer = deque(
                     [r for r in history_buffer if r[0] != corrected_az]

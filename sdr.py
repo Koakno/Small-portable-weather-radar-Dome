@@ -105,6 +105,78 @@ def dechirp_range_profile(tx_chirp, rx_samples, chirp_rate_hz_per_s, sample_rate
     return ranges_m[valid] / 1000.0, np.abs(spectrum[valid])   # (range_km array, strength array)
 
 
+def dechirp_range_doppler(tx_chirp, rx_burst, chirp_rate_hz_per_s, sample_rate_hz,
+                           max_range_km, min_range_km, wavelength_m, snr_floor=4.0):
+    """
+    Range-Doppler processing on a burst of consecutive chirps captured
+    at one fixed azimuth. This is what actually gets you rotation
+    detection instead of just reflectivity: range comes from the same
+    fast-time dechirp+FFT as dechirp_range_profile (once per chirp),
+    velocity comes from a second FFT across the chirp-to-chirp PHASE
+    progression at each range bin (slow-time FFT) -- this only works
+    because FMCW dechirp output is complex, not just magnitude; a
+    target's phase advances chirp-to-chirp in proportion to its radial
+    velocity, and that's the same principle every automotive FMCW radar
+    uses to get range and speed from one waveform.
+
+    rx_burst must be a flat array of n_chirps * len(tx_chirp) samples,
+    n_chirps consecutive repeats of the same chirp back to back with no
+    gap -- see get_range_doppler_profile()'s capture, which enforces this.
+
+    Returns (ranges_km, strength, velocity_mps) as three same-length
+    arrays. velocity_mps is np.nan for any range bin without a real
+    return (SNR below snr_floor above the noise floor) -- callers MUST
+    check for nan and skip those bins rather than treating them as a
+    genuine zero-velocity return, or every empty range cell reports as
+    "not rotating" instead of "no data," which would corrupt couplet
+    detection (a real gap in coverage would look identical to
+    confirmed non-rotating precipitation).
+
+    Sign convention: positive velocity = receding (range increasing),
+    consistent with dechirp_range_profile's delay sign. NOT yet
+    confirmed against a real moving target on actual hardware --
+    verify this before trusting the sign of any reported rotation
+    direction.
+    """
+    n_per_chirp = len(tx_chirp)
+    n_chirps = len(rx_burst) // n_per_chirp
+    if n_chirps < 2:
+        return np.array([]), np.array([]), np.array([])
+
+    burst = rx_burst[:n_chirps * n_per_chirp].reshape(n_chirps, n_per_chirp)
+
+    # fast-time: dechirp each chirp against the reference, keep COMPLEX
+    # output (not magnitude) -- the slow-time FFT below needs phase
+    mixed = burst * np.conj(tx_chirp)[np.newaxis, :]
+    range_fft = np.fft.fft(mixed, axis=1)
+
+    freqs = np.fft.fftfreq(n_per_chirp, d=1 / sample_rate_hz)
+    ranges_m = -freqs * C / (2 * chirp_rate_hz_per_s)
+    valid = (ranges_m >= min_range_km * 1000) & (ranges_m <= max_range_km * 1000)
+    range_fft = range_fft[:, valid]          # (n_chirps, n_valid_ranges)
+    ranges_km = ranges_m[valid] / 1000.0
+
+    # slow-time: FFT across chirps (axis 0) at each range bin
+    doppler_fft = np.fft.fft(range_fft, axis=0)
+    doppler_fft = np.fft.fftshift(doppler_fft, axes=0)
+    doppler_freqs = np.fft.fftshift(np.fft.fftfreq(n_chirps, d=(n_per_chirp / sample_rate_hz)))
+
+    magnitude = np.abs(doppler_fft)          # (n_chirps, n_valid_ranges)
+    strength = magnitude.max(axis=0)         # per-range reflectivity: strongest Doppler bin
+
+    noise_floor = np.median(magnitude)
+    peak_idx = np.argmax(magnitude, axis=0)
+    peak_mag = magnitude[peak_idx, np.arange(magnitude.shape[1])]
+
+    peak_freq = doppler_freqs[peak_idx]
+    velocity_mps = peak_freq * wavelength_m / 2.0
+
+    has_signal = peak_mag > (noise_floor * snr_floor)
+    velocity_mps = np.where(has_signal, velocity_mps, np.nan)
+
+    return ranges_km, strength, velocity_mps
+
+
 class RadarSDR:
     def __init__(self):
         self.sdr = None
@@ -125,18 +197,32 @@ class RadarSDR:
         self._sim_last_update = time.time()
 
     def _make_sim_cells(self):
-        def cell(bearing_deg, distance_km, heading_deg, speed_kmh, radius_km, core_strength):
+        def cell(bearing_deg, distance_km, heading_deg, speed_kmh, radius_km, core_strength,
+                 rotating=False, tangential_velocity_mps=0.0, rotation_radius_km=1.0):
             return {
                 "x": distance_km * math.sin(math.radians(bearing_deg)),
                 "y": distance_km * math.cos(math.radians(bearing_deg)),
                 "heading_deg": heading_deg,
                 "speed_kmh": speed_kmh,
                 "radius_km": radius_km,
-                "core_strength": core_strength
+                "core_strength": core_strength,
+                # only used by get_range_doppler_profile's simulation
+                # branch, when config.DOPPLER_ENABLED -- a real cell's
+                # "rotating" and "core_strength" would be independent
+                # properties, this is just for demoing the feature
+                "rotating": rotating,
+                "tangential_velocity_mps": tangential_velocity_mps,
+                "rotation_radius_km": rotation_radius_km,
             }
         return [
             cell(bearing_deg=250, distance_km=16, heading_deg=70, speed_kmh=45, radius_km=2.5, core_strength=0.9),
-            cell(bearing_deg=230, distance_km=10, heading_deg=75, speed_kmh=40, radius_km=3.0, core_strength=0.55)
+            cell(bearing_deg=230, distance_km=10, heading_deg=75, speed_kmh=40, radius_km=3.0, core_strength=0.55),
+            # close enough to fall within DOPPLER_MAX_RANGE_KM's shorter
+            # range window (the other two cells are both well beyond it),
+            # so rotation detection actually has something to find in
+            # simulation mode -- see _simulate_range_doppler()
+            cell(bearing_deg=45, distance_km=5, heading_deg=200, speed_kmh=30, radius_km=1.5, core_strength=0.8,
+                 rotating=True, tangential_velocity_mps=42, rotation_radius_km=1.0),
         ]
 
     def _advance_sim_cells(self):
@@ -198,6 +284,19 @@ class RadarSDR:
             self._tx_chirp, self._chirp_rate = build_fmcw_chirp(
                 config.FMCW_CHIRP_BANDWIDTH_HZ,
                 config.FMCW_CHIRP_DURATION_S,
+                self.sample_rate
+            )
+
+            # separate, much shorter chirp used only for Doppler/rotation
+            # bursts (see get_range_doppler_profile) -- deliberately
+            # different tradeoff than the main ranging chirp: short
+            # enough to give a usable unambiguous velocity window, at
+            # the cost of a much shorter usable range. Not transmitted
+            # continuously -- swapped in temporarily per burst, same
+            # pattern as the Morse ID buffer swap.
+            self._tx_chirp_doppler, self._chirp_rate_doppler = build_fmcw_chirp(
+                config.DOPPLER_CHIRP_BANDWIDTH_HZ,
+                config.DOPPLER_CHIRP_DURATION_S,
                 self.sample_rate
             )
 
@@ -393,6 +492,112 @@ class RadarSDR:
         except Exception as e:
             print(f"[SDR] Pluto capture failed: {e}")
             return []
+
+    def _simulate_range_doppler(self, azimuth):
+        """
+        Simulation-mode counterpart to get_range_doppler_profile(), so
+        rotation detection is actually demoable without real hardware --
+        same principle as the rest of this class falling back to
+        simulated storm cells. Only the sim cell(s) with "rotating":
+        True (see _make_sim_cells) produce a couplet: azimuths on one
+        side of the cell's center bearing simulate approaching motion,
+        the other side simulates receding, so as the (real or
+        simulated) sweep passes through it, check_rotation() in
+        radar_scanner.py picks up the same opposite-sign swing it
+        would from a real rotating column. Every other range bin
+        reports nan (no data), same convention as the real capture.
+        """
+        ranges_km = np.arange(config.MIN_RANGE_KM, config.DOPPLER_MAX_RANGE_KM, 0.5)
+        strength = np.zeros_like(ranges_km)
+        velocity_mps = np.full_like(ranges_km, np.nan)
+
+        for c in self._sim_cells:
+            if not c.get("rotating"):
+                continue
+
+            bearing = math.degrees(math.atan2(c["x"], c["y"])) % 360
+            dist_km = math.hypot(c["x"], c["y"])
+            if dist_km > config.DOPPLER_MAX_RANGE_KM:
+                continue  # rotating cell is currently outside Doppler-mode's shorter range
+
+            az_offset = ((azimuth - bearing + 180) % 360) - 180   # signed, -180..180
+            angular_radius_deg = max(2.0, math.degrees(math.atan2(c["rotation_radius_km"], max(dist_km, 0.3))))
+            if abs(az_offset) > angular_radius_deg:
+                continue  # this azimuth isn't within the simulated rotation core
+
+            in_range = np.abs(ranges_km - dist_km) <= c["rotation_radius_km"]
+            sign = 1.0 if az_offset > 0 else -1.0
+            velocity_mps[in_range] = sign * c["tangential_velocity_mps"]
+            strength[in_range] = c["core_strength"]
+
+        return ranges_km, strength, velocity_mps
+
+    def get_range_doppler_profile(self, azimuth=0.0):
+        """
+        Rotation/velocity detection burst -- Pluto only, opt-in via
+        config.DOPPLER_ENABLED. Temporarily swaps the continuous
+        ranging chirp out for config.FMCW_CHIRPS_PER_BURST back-to-back
+        repeats of the shorter Doppler chirp, captures the whole burst
+        in one rx(), runs range-Doppler processing, then swaps the
+        ranging chirp back in. The dish briefly stops normal ranging
+        during this -- same tradeoff as the Morse ID, a short pause in
+        exchange for the burst.
+
+        UNVERIFIED AGAINST REAL HARDWARE, same caveats as
+        _get_range_profile_pluto -- this needs bench validation with a
+        real target of known velocity before you trust the sign or
+        magnitude of anything it reports.
+
+        `azimuth` is only used by the simulation fallback below (real
+        hardware doesn't need it -- the dish is physically pointed
+        there already when the capture happens).
+
+        Returns (ranges_km, strength, velocity_mps) as three same-
+        length arrays -- velocity_mps is np.nan wherever there's no
+        real return (see dechirp_range_doppler's docstring). Returns
+        three empty arrays if this isn't the Pluto backend and
+        simulation isn't active.
+        """
+        if not self.connected:
+            return self._simulate_range_doppler(azimuth)
+        if self.backend != "pluto":
+            return np.array([]), np.array([]), np.array([])
+        try:
+            self.sdr.tx_destroy_buffer()
+
+            burst_chirp = np.tile(self._tx_chirp_doppler, config.FMCW_CHIRPS_PER_BURST)
+            tx_samples = (burst_chirp * 2**14).astype(np.complex64)
+            self.sdr.tx_cyclic_buffer = False
+            self.sdr.tx(tx_samples)
+
+            prev_buffer_size = self.sdr.rx_buffer_size
+            self.sdr.rx_buffer_size = len(burst_chirp)
+            rx_samples = self.sdr.rx()
+            self.sdr.rx_buffer_size = prev_buffer_size
+
+            rx_samples = np.asarray(rx_samples, dtype=np.complex64) / 2**14
+
+            ranges_km, strength, velocity_mps = dechirp_range_doppler(
+                self._tx_chirp_doppler, rx_samples, self._chirp_rate_doppler,
+                self.sample_rate, config.DOPPLER_MAX_RANGE_KM, config.MIN_RANGE_KM,
+                config.RADAR_WAVELENGTH_M
+            )
+
+            # resume continuous ranging chirp
+            tx_samples = (self._tx_chirp * 2**14).astype(np.complex64)
+            self.sdr.tx_cyclic_buffer = True
+            self.sdr.tx(tx_samples)
+
+            return ranges_km, strength, velocity_mps
+        except Exception as e:
+            print(f"[SDR] Doppler burst capture failed: {e}")
+            try:
+                tx_samples = (self._tx_chirp * 2**14).astype(np.complex64)
+                self.sdr.tx_cyclic_buffer = True
+                self.sdr.tx(tx_samples)
+            except Exception:
+                pass
+            return np.array([]), np.array([]), np.array([])
 
     def get_signal_power(self, capture_ms=10.0):
         """

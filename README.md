@@ -181,16 +181,24 @@ portable_radar/
 |-- run.py                        Entry point, elevation prompt, launches stack
 |-- config.py                     All settings in one place
 |-- app.py                        Flask web server, /api/telemetry endpoint
-|-- radar_scanner.py              Main scan loop thread, alerts, storm tracking
+|-- radar_scanner.py              Main scan loop thread (local SDR path), alerts, storm tracking
+|-- nexrad_scanner.py             NEXRAD internet radar backend (see NEXRAD Mode below)
 |-- motor.py                      RS-485 motor control, paced sweep, position verify
 |-- sdr.py                        Pluto (FMCW, transmitting) + HackRF (receive-only aux) backends, auto-detected, + simulation fallback
 |-- gps.py                        NMEA GPS parser (with checksum validation), speed detection, transit mode
 |-- noaa_wx.py                    NOAA Weather Radio SAME alert decoder, own RX-only hardware, optional (NOAA_ENABLED in config.py)
-|-- simplify_maps.py              One-time GeoJSON optimization (run once before first use)
+|-- simplify_maps.py              One-time GeoJSON optimization (run once before first use, or again if you swap in new map data)
+|-- test_nexrad_decoder.py        Offline test for the NEXRAD Level-II decoder
 |-- portable_radar_simulator.html No-hardware standalone browser demo (see above)
+|-- requirements-nexrad.txt       Python deps for NEXRAD mode + the web server (waitress)
+|-- README_TERMUX_NEXRAD.md       NEXRAD mode setup/config details
 |-- static/
 |   |-- indiana_counties.geojson
-|   `-- indiana_roads.geojson
+|   |-- indiana_roads.geojson
+|   |-- manifest.json             PWA manifest (Add to Home Screen support)
+|   |-- service-worker.js         PWA shell/map caching, see PWA section below
+|   |-- icon-192.png
+|   `-- icon-512.png
 `-- templates/
     `-- index.html                Live radar PPI display
 ```
@@ -205,15 +213,19 @@ sudo apt install python3-pip python3-numpy \
      soapysdr-tools soapysdr-module-hackrf
 
 # Python dependencies
-pip install flask pyserial
+pip install flask pyserial waitress
 # If you're running the Pluto/FMCW path, also:
 pip install pyadi-iio
+# If you're running NEXRAD internet radar mode, see requirements-nexrad.txt
+# (no compiled scientific packages needed for that path)
 
 # Clone this repo
 git clone https://github.com/Koakno/Small-portable-weather-radar-Dome
 cd Small-portable-weather-radar-Dome/portable_radar
 
-# Optimize map files (run once before first use)
+# Optimize map files (run once before first use, or again if you swap in
+# new/different map data -- safe to re-run, it's a no-op on files it's
+# already processed)
 python3 simplify_maps.py
 
 # Run
@@ -224,11 +236,13 @@ python3 run.py
 
 ```bash
 pkg install python python-numpy
-pip install --break-system-packages pyserial flask
+pip install --break-system-packages pyserial flask waitress
 python3 run.py
 ```
 
 Confirmed working in Termux without any hardware attached (SDR/motor/GPS all gracefully fall back to simulation/manual mode). Note: if you're replacing an older copy of the project folder in Termux, make sure it's actually deleted and not just moved to your file manager's recycle bin — Termux can end up still seeing stale files otherwise.
+
+The web server runs on `waitress` (a production-grade WSGI server), not Flask's built-in dev server. This matters if you're exposing the display remotely (Cloudflare Tunnel, ngrok, etc.) — the dev server can't reliably keep up with concurrent/proxied connections and requests will silently queue up and stall. `run.py` will fall back to the dev server with a warning if `waitress` isn't installed, but that fallback is only meant for quick local-network testing.
 
 ### Configuration
 
@@ -293,6 +307,7 @@ Tiered alert feed, generated once per full sweep. Every tier except TRACK requir
 | CAUTION | Storm core in range |
 | WARNING | Supercell-scale signature (high density of strong returns) |
 | DANGER | Extreme-strength return within 5 km |
+| ROTATION | Velocity couplet between adjacent azimuths (opt-in, Pluto only — see below) |
 | TRACK | Multi-sweep storm heading/speed, with a widening cone of uncertainty (informational, not debounced — this reflects current motion, not a threshold event) |
 
 ### Transit Mode
@@ -309,6 +324,36 @@ Below threshold, full azimuth sweeps resume automatically, alternating direction
 ### Storm Track / Cone of Uncertainty
 
 Tracks the centroid of the strongest return cluster across sweeps, derives a heading and speed, and projects it forward 5/10/15/20 minutes as a widening cone drawn directly on the PPI display. The cone width is driven by how consistent the storm's recent heading has actually been — a steady bearing narrows it, a wobbling one widens it — rather than a fixed value.
+
+### Rotation / Velocity Couplet Detection
+
+**Local hardware (Pluto) path — opt-in, off by default** (`config.DOPPLER_ENABLED = False`). Everything else described in this README for the local radar path is reflectivity-only — how *strong* a return is, not how fast it's moving. This is the one piece that gets actual velocity, and it's what a real tornado-vortex-signature detection needs: a sharp opposite-sign velocity swing between adjacent beam positions at the same range, the same couplet signature NEXRAD and Doppler-on-Wheels trucks look for.
+
+It works by capturing a short burst of consecutive FMCW chirps at one fixed azimuth and measuring the phase progression chirp-to-chirp at each range bin — that phase shift is directly proportional to radial velocity, the same principle every automotive FMCW radar uses to get range and speed from one waveform. Each azimuth's velocity-by-range gets compared against the previous azimuth's; a swing past `config.DOPPLER_COUPLET_THRESHOLD_MPS` with opposite sign gets logged as a `ROTATION` alert, run through the same 2-sweep-confirm / 30s-cooldown debounce as every other alert type.
+
+This uses a deliberately different, much shorter chirp than normal ranging (`DOPPLER_CHIRP_DURATION_S`, 150µs by default vs. the 1ms ranging chirp) — a real, unavoidable tradeoff, not a bug: a shorter chirp gives a wider unambiguous velocity window before it aliases, at the direct cost of usable range, since the round-trip time to a target has to stay well under the chirp duration for the math to hold. At the defaults that's roughly ±109 mph unambiguous velocity out to about 7 km (`DOPPLER_MAX_RANGE_KM`) — short range compared to normal reflectivity scanning, but rotation detection is inherently a close-range feature anyway (see [Detection Range](#detection-range--set-your-expectations-honestly) and the beamwidth discussion in [Why This Exists](#why-this-exists) — the same close-range advantage that beats NEXRAD's overshoot problem also means a much tighter beam footprint for actually resolving a rotating column into separate inbound/outbound returns).
+
+**This is genuinely unverified against real hardware**, more so than the rest of the FMCW path — the DSP has been tested against synthetic targets of known range and velocity (recovered within ~1% error), and the couplet logic has been tested against synthetic adjacent-azimuth scenarios, but the sign convention, the actual achievable SNR, and the `DOPPLER_COUPLET_THRESHOLD_MPS` default (15 m/s, picked as a reasonable starting point, not validated against any real observed rotation) all need real-target bench testing before you'd want to trust what this reports. Confirm against a target of known velocity before relying on it in the field.
+
+Both the Python simulation fallback and `portable_radar_simulator.html` include a rotating cell so this is actually demoable without hardware — one of the standalone demo's three simulated storm cells produces a real velocity couplet as the sweep crosses it, and the Python fallback does the same when `DOPPLER_ENABLED = True`.
+
+**NEXRAD internet mode — always on, not gated by `DOPPLER_ENABLED`.** That flag only controls the local SDR's FMCW-burst velocity workaround described above; a real NEXRAD Level-II volume already carries a genuine `VEL` moment measured by the ground radar itself, so `nexrad_scanner.py` runs the same adjacent-radial couplet check against real Doppler data on every decoded volume, no opt-in required and no chirp/range tradeoff to think about. It's arguably the more trustworthy of the two rotation paths, since it's real measured velocity rather than an FMCW phase-progression approximation.
+
+A ROTATION alert (from either path) also gets a spinning marker directly on the PPI display at the couplet's location (curl direction matches `rotation_sense`, CW or CCW) plus a matching ↻/↺ icon next to it in the sidebar alert feed — deliberately more attention-grabbing than plain text, since a couplet is exactly the kind of thing you don't want to miss on a quick glance at the scope. A short legend explaining the symbol sits in the sidebar next to the reflectivity color key.
+
+---
+
+## NEXRAD Internet Radar Mode
+
+Set `RADAR_SOURCE = "nexrad"` in `config.py` to run entirely off public NEXRAD Level-II data instead of the local dish — no SDR, motor, or dome hardware required at all. This is what the demo at [radar.koakno.com](https://radar.koakno.com) runs, and it's meant for people who like the display/alert/tracking software but don't have (or want) the RF hardware. See `README_TERMUX_NEXRAD.md` for the full configuration reference (site selection, observer-vs-radar-site map centering, range settings).
+
+**Architecture note:** the actual volume decode — HTTP fetch from AWS, gzip/bz2 decompression, then a pure-Python `struct.unpack` parse of the binary radial data — is real CPU work with no compiled/vectorized fast path (`nexrad_scanner.py` deliberately has zero NumPy/SciPy/Py-ART dependency, see the module docstring). Running that inline in the same process as the web server starves Python's GIL and stalls `/api/telemetry` responses for however long a volume takes to decode — invisible on localhost, but it turns into request pileups and a UI that won't finish loading once there's real network latency in the path (e.g. over a Cloudflare Tunnel). The decode now runs in its own `multiprocessing.Process` — a genuinely separate OS process with its own interpreter and GIL — and only the final compact result (already-reduced `returns`/`velocity`/`alerts`, not the raw radial data) crosses back over a queue. The web server's threads never wait on it.
+
+---
+
+## Running as an App (PWA)
+
+The web UI is installable as a standalone app via `static/manifest.json` and `static/service-worker.js` — open the page in Chrome (desktop or Android) and use "Add to Home Screen" / "Install". It launches without browser chrome, in landscape, with its own icon. The service worker caches the page shell and the (large, mostly-static) map overlay files so reloads are fast; it deliberately never caches `/api/telemetry` — that always hits the network live, so the display can't get stuck showing stale/frozen data.
 
 ---
 
@@ -390,6 +435,8 @@ General ham licensing background, if you're starting from zero:
 ## Recent Fixes
 
 A round of community testing surfaced several real bugs that are now fixed: azimuth sweep double-sampling the 0°/360° boundary, the DANGER alert threshold not matching its own displayed wording, a motor command reply that could be misread as a failure, a serial read that could stall a full second waiting on a silent controller, GPS fix status that never cleared after a lost fix, missing NMEA checksum validation, a hardcoded range scale baked into five places in the display instead of following `MAX_RANGE_KM`, hardcoded N/W hemisphere labels, map feature culling that tested a single vertex instead of a bounding box, and the SDR connection never being explicitly closed on shutdown. Thanks to everyone who dug into the code and reported these.
+
+Adding NEXRAD mode surfaced a separate round of remote-access bugs, all specific to running this over a Cloudflare Tunnel rather than plain LAN: the web server has switched from Flask's built-in dev server to `waitress`, since the dev server can't reliably handle tunnel/proxy connection patterns and requests would silently queue up and stall; `simplify_maps.py`'s point-thinning pass wasn't actually reducing anything on real map data (the size was almost entirely oversized coordinate precision and unused feature properties, not redundant points — it now rounds coordinates and strips properties the frontend never reads, cutting the bundled Indiana map files roughly in half); and the NEXRAD volume decode — a genuinely CPU-heavy pure-Python parse with no compiled dependency — has moved out of the main process into its own `multiprocessing.Process`, since running it inline was starving the GIL and stalling the web server's request threads for however long a decode took.
 
 ---
 

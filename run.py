@@ -17,6 +17,7 @@ import sys
 import os
 import time
 import webbrowser
+from radar_backend import create_scanner
 from radar_scanner import RadarScanner
 from app import init_web_server
 from noaa_wx import NOAAWeatherRadio
@@ -152,25 +153,34 @@ def print_banner():
 def main():
     print_banner()
 
-    # Detect elevation motor before prompting user
-    has_elevation_motor = detect_elevation_motor()
+    # The physical radar needs elevation/motor setup. NEXRAD does not.
+    if config.RADAR_SOURCE.lower() == "nexrad":
+        print()
+        print("  NEXRAD internet radar mode selected.")
+        print("  Skipping physical dish/elevation setup.")
+        print()
+        scanner = create_scanner()
+    else:
+        # Detect elevation motor before prompting user
+        has_elevation_motor = detect_elevation_motor()
 
-    # Get elevation configuration from user
-    elevation = get_elevation_config(has_elevation_motor)
+        # Get elevation configuration from user
+        elevation = get_elevation_config(has_elevation_motor)
 
-    # Calculate azimuth correction for this elevation
-    az_correction = azimuth_correction_for_elevation(elevation)
+        # Calculate azimuth correction for this elevation
+        az_correction = azimuth_correction_for_elevation(elevation)
 
-    print()
-    print("  Starting radar stack...")
-    print()
+        print()
+        print("  Starting radar stack...")
+        print()
 
-    # Pass elevation config into scanner
-    scanner = RadarScanner(
-        elevation=elevation,
-        az_correction=az_correction,
-        elevation_motor=has_elevation_motor
-    )
+        # Pass elevation config into the physical scanner
+        scanner = RadarScanner(
+            elevation=elevation,
+            az_correction=az_correction,
+            elevation_motor=has_elevation_motor
+        )
+
     scanner.start()
 
     # NOAA Weather Radio -- separate hardware, separate thread, entirely
@@ -197,11 +207,24 @@ def main():
     print()
 
     try:
+        # Werkzeug's dev server (even with threaded=True) isn't built to
+        # handle cloudflared's connection reuse/multiplexing reliably --
+        # requests can queue up and hang instead of completing, which is
+        # exactly the "shell loads, nothing populates" symptom over the
+        # tunnel. waitress is a real production WSGI server (pure Python,
+        # no C build step) that handles concurrent connections properly.
+        from waitress import serve
+        serve(app, host=config.WEB_HOST, port=config.WEB_PORT, threads=8)
+    except ImportError:
+        print("  [!] waitress not installed -- falling back to the Flask")
+        print("      dev server. Run: pip install waitress --break-system-packages")
+        print("      This fallback is NOT reliable over the Cloudflare tunnel.")
         app.run(
             host=config.WEB_HOST,
             port=config.WEB_PORT,
             debug=False,
-            use_reloader=False
+            use_reloader=False,
+            threaded=True
         )
     except KeyboardInterrupt:
         print("\n  [Core] Shutdown requested by user...")

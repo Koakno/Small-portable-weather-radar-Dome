@@ -87,8 +87,59 @@ FMCW_TX_INJECT_HZ = LNB_LO_HZ - FMCW_TARGET_FREQ_HZ   # what actually gets sent 
 FMCW_CHIRP_BANDWIDTH_HZ = 10_000_000   # <= ~20MHz, the AD9363's real RF bandwidth ceiling
 FMCW_SAMPLE_RATE_HZ     = 15_000_000   # must exceed bandwidth; verify actual sustained rate on real hardware
 FMCW_CHIRP_DURATION_S   = 0.001        # 1ms, 5x margin over the 200us round trip to MAX_RANGE_KM
-FMCW_CHIRPS_PER_BURST   = 32           # for Doppler processing later, unused by range-only mode
+FMCW_CHIRPS_PER_BURST   = 32           # chirps per Doppler burst -- see DOPPLER_ENABLED below
+
+# Rotation/velocity detection (Pluto only). This is what actually gets
+# you a tornado-vortex-signature-style detection instead of just
+# reflectivity: velocity comes from the phase progression across a
+# burst of consecutive chirps at one azimuth (see sdr.py's
+# dechirp_range_doppler for the how/why), and rotation gets flagged
+# by comparing that velocity against the ADJACENT azimuth's velocity
+# at the same range -- a sharp opposite-sign swing between neighboring
+# beam positions is the same couplet signature NEXRAD/DOW look for.
+#
+# Deliberately uses a SEPARATE, much shorter chirp than normal ranging
+# (DOPPLER_CHIRP_DURATION_S vs FMCW_CHIRP_DURATION_S) -- shorter chirps
+# give a wider unambiguous velocity window before aliasing, at the
+# direct cost of usable range, since the round-trip time to a target
+# has to stay well under the chirp duration for the dechirp math to
+# hold. This trades range for velocity range on purpose: rotation
+# detection is inherently a close-range feature (see the README's
+# beamwidth-vs-distance discussion), so DOPPLER_MAX_RANGE_KM is much
+# smaller than MAX_RANGE_KM, not a bug.
+#
+# False by default -- costs a short pause in normal ranging every
+# burst (see get_range_doppler_profile's docstring), and the whole
+# pipeline is UNVERIFIED AGAINST REAL HARDWARE. Confirm the sign and
+# magnitude of reported velocity against a real target of known speed
+# before trusting anything this flags as rotation.
+DOPPLER_ENABLED = False
+
+DOPPLER_CHIRP_BANDWIDTH_HZ = 15_000_000
+DOPPLER_CHIRP_DURATION_S = 150e-6       # 150us -- ~+/-109 mph unambiguous velocity
+DOPPLER_MAX_RANGE_KM = 7                # usable range is short by design, see above
+
+RADAR_WAVELENGTH_M = 3e8 / FMCW_TARGET_FREQ_HZ   # ~2.93cm at 10.25GHz, used for velocity conversion
+
+# Minimum |velocity difference| between adjacent azimuth gates at the
+# same range to flag as a rotation couplet. 15 m/s is a starting point
+# (~34mph combined shear across one AZIMUTH_STEP), not a validated
+# meteorological threshold -- tune against real observed data once you
+# have some, this number has no field verification behind it yet.
+DOPPLER_COUPLET_THRESHOLD_MPS = 15.0
 PLUTO_URI = "ip:192.168.2.1"           # default Pluto/Zynq network address, change to match your setup
+
+# Radar input backend
+RADAR_SOURCE = "local"  # "local" or "nexrad"
+NEXRAD_SITE = "KIND"
+NEXRAD_POLL_SECONDS = 30
+NEXRAD_MAX_RANGE_KM = 230.0
+
+# Display/map center is independent of the NEXRAD radar site.
+# "manual" = MANUAL_LAT/MANUAL_LON; "gps" = live USB GPS with
+# manual coordinates used as a fallback when there is no fix.
+MAP_CENTER_MODE = "gps"
+NEXRAD_VIEW_RANGE_KM = 100.0
 
 # Web server
 WEB_HOST = "0.0.0.0"            # needed for cloudflare tunnel / LAN access

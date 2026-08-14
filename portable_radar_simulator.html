@@ -88,6 +88,7 @@
         .CAUTION { background: rgba(234,179,8,0.15);  border-color: #eab308; color: #fef08a; }
         .INFO    { background: rgba(56,189,248,0.15); border-color: #38bdf8; color: #bae6fd; }
         .TRACK   { background: rgba(168,85,247,0.15); border-color: #a855f7; color: #d8b4fe; }
+        .ROTATION{ background: rgba(236,72,153,0.15); border-color: #ec4899; color: #f9a8d4; }
 
         .status-on  { color: #4ade80; font-weight: bold; }
         .status-off { color: #f87171; font-weight: bold; }
@@ -145,6 +146,15 @@
                 <div class="color-row"><div class="color-box" style="background:#ffff00"></div><span>30 - 50 Mod. Rain</span></div>
                 <div class="color-row"><div class="color-box" style="background:#00cc00"></div><span>10 - 30 Light Rain</span></div>
                 <div class="color-row"><div class="color-box" style="background:#00ffff"></div><span>&lt; 10 Clear Air</span></div>
+            </div>
+        </div>
+
+        <div class="widget">
+            <div class="widget-title">Rotation Marker</div>
+            <div class="color-bar-container" style="font-size:11px; color:#94a3b8;">
+                <div class="color-row"><span style="color:#ec4899; font-size:16px; margin-right:8px;">&#8635;</span><span>CW velocity couplet</span></div>
+                <div class="color-row"><span style="color:#ec4899; font-size:16px; margin-right:8px;">&#8634;</span><span>CCW velocity couplet</span></div>
+                <div style="margin-top:4px; line-height:1.4;">Spinning marker + sidebar alert = possible rotation detected. Direction shown is the raw velocity sign transition, not a confirmed vortex handedness -- see README.</div>
             </div>
         </div>
 
@@ -230,7 +240,8 @@
             MANUAL_LON: -86.1336,
             MANUAL_ALT: 248,
             DRIVING_SPEED_MPH: 45,
-            DRIVING_HEADING_DEG: 20
+            DRIVING_HEADING_DEG: 20,
+            DOPPLER_COUPLET_THRESHOLD_MPS: 15.0
         };
 
         // mirrors radar_scanner.py's self.state, so updateSidebar/renderFrame/
@@ -254,23 +265,80 @@
             };
         }
 
-        function makeCell(distKm, bearingDeg, headingDeg, speedKmh, coreStrength, radiusKm, wobble) {
+        function makeCell(distKm, bearingDeg, headingDeg, speedKmh, coreStrength, radiusKm, wobble, rotating, tangentialVelocityMps, rotationRadiusKm) {
             const [lat, lon] = projectLatLon(state.location.lat, state.location.lon, bearingDeg, distKm);
-            return { lat, lon, headingDeg, speedKmh, coreStrength, radiusKm, wobble };
+            return { lat, lon, headingDeg, speedKmh, coreStrength, radiusKm, wobble,
+                     rotating: !!rotating, tangentialVelocityMps: tangentialVelocityMps || 0, rotationRadiusKm: rotationRadiusKm || 1.0 };
+        }
+
+        // rotation/couplet demo state -- mirrors radar_scanner.py's
+        // check_rotation() but simplified: rather than a full simulated
+        // range-Doppler array, this just tracks whether each azimuth
+        // falls on the approaching or receding side of the one rotating
+        // cell's bearing, same underlying idea (opposite-sign velocity
+        // swing between adjacent beam positions = couplet), ported for
+        // a lightweight in-browser demo rather than real DSP.
+        let prevRotationVelocity = null;
+        let prevRotationAzimuth = null;
+        let rotationCandidate = null;
+
+        function checkRotation(az) {
+            const site = state.location;
+            const cell = cells.find(c => c.rotating);
+            if (!cell) return;
+
+            const [bearing, distKm] = bearingDistanceKm(site.lat, site.lon, cell.lat, cell.lon);
+            const angularRadiusDeg = Math.max(2, Math.atan2(cell.rotationRadiusKm, Math.max(distKm, 0.3)) * 180/Math.PI);
+            const azOffset = ((az - bearing + 540) % 360) - 180;
+
+            let currentVelocity = null;
+            if (Math.abs(azOffset) <= angularRadiusDeg) {
+                currentVelocity = (azOffset > 0 ? 1 : -1) * cell.tangentialVelocityMps;
+            }
+
+            if (prevRotationVelocity !== null && currentVelocity !== null) {
+                const shear = currentVelocity - prevRotationVelocity;
+                const sameSign = (currentVelocity > 0) === (prevRotationVelocity > 0);
+                if (Math.abs(shear) >= CFG.DOPPLER_COUPLET_THRESHOLD_MPS && !sameSign) {
+                    // see radar_scanner.py's check_rotation() for the same
+                    // caveat: this is the direction of the sign transition
+                    // as azimuth increases, not a verified cyclonic/
+                    // anticyclonic determination
+                    const sense = prevRotationVelocity < 0 ? "cw" : "ccw";
+                    rotationCandidate = {
+                        type: "ROTATION",
+                        msg: `Velocity couplet: ${prevRotationVelocity.toFixed(0)}/${currentVelocity>0?'+':''}${currentVelocity.toFixed(0)} m/s across ${CFG.AZIMUTH_STEP}° -- possible rotation`,
+                        range: `${distKm.toFixed(1)} km`,
+                        az: `${az}°`,
+                        rotation_sense: sense
+                    };
+                }
+            }
+
+            prevRotationVelocity = currentVelocity;
+            prevRotationAzimuth = az;
         }
 
         function resetSimulation() {
             state = freshState();
             // cell 1 drifts toward the site -- triggers the full
             // INFO->CAUTION->WARNING->DANGER chain then passes through.
-            // cell 2 is a weaker trailing one for a fuller-looking scope
+            // cell 2 is a weaker trailing one for a fuller-looking scope.
+            // cell 3 is closer in and rotating -- demos the ROTATION
+            // alert (opt-in on the real hardware via config.DOPPLER_ENABLED,
+            // always on here since this demo has no hardware tradeoffs
+            // to gate it behind).
             cells = [
                 makeCell(16, 250, 70, 45, 0.9, 2.5, 8),
-                makeCell(10, 230, 75, 40, 0.55, 3.0, 10)
+                makeCell(10, 230, 75, 40, 0.55, 3.0, 10),
+                makeCell(5, 45, 200, 30, 0.8, 1.5, 6, true, 42, 1.0)
             ];
             cellHistory = [];
             slots = new Array(180).fill(null).map(() => []);
             simClockMs = 0;
+            prevRotationVelocity = null;
+            prevRotationAzimuth = null;
+            rotationCandidate = null;
         }
 
         // stands in for sdr.py's range-profile capture -- points clustered
@@ -372,7 +440,11 @@
             }
             if (extreme.length) {
                 const maxEx = extreme.reduce((a,b) => a[2]>b[2]?a:b);
-                if (maxEx[1] < 6.0) alerts.push({ type: "DANGER", msg: "Severe cell / Core within 5km zone", range: `${maxEx[1].toFixed(1)} km`, az: `${maxEx[0]}°` });
+                if (maxEx[1] < 5.0) alerts.push({ type: "DANGER", msg: "Severe cell / Core within 5km zone", range: `${maxEx[1].toFixed(1)} km`, az: `${maxEx[0]}°` });
+            }
+            if (rotationCandidate) {
+                alerts.push(rotationCandidate);
+                rotationCandidate = null;
             }
             if (track.heading_deg !== null) {
                 alerts.push({
@@ -440,8 +512,14 @@
                 state.sweep_count++;
                 state.returns = slots.flat();
                 processAlerts(state.returns);
+                // reset at sweep boundary -- comparing the last azimuth of
+                // the previous sweep against the first of this one would
+                // span a whole sweep's worth of real time, same reasoning
+                // as radar_scanner.py's check_rotation() reset
+                prevRotationVelocity = null;
             }
             state.current_azimuth = az;
+            checkRotation(az);
             const slotIdx = Math.floor(az / CFG.AZIMUTH_STEP) % slots.length;
             slots[slotIdx] = generateReturnsForAzimuth(az);
             state.returns = slots.flat();
@@ -540,7 +618,7 @@
                 alertBox.innerHTML = '<div style="color:#4a5568;font-size:12px;">Monitoring clear airspace...</div>';
             }
             data.alerts.forEach(a => {
-                alertBox.innerHTML += `<div class="alert-item ${a.type}"><strong>[${a.type}]</strong> ${a.msg} (Az: ${a.az}, Rng: ${a.range})</div>`;
+                alertBox.innerHTML += `<div class="alert-item ${a.type}"><strong>[${a.type}]${a.type === "ROTATION" ? (a.rotation_sense === "cw" ? " &#8635;" : " &#8634;") : ""}</strong> ${a.msg} (Az: ${a.az}, Rng: ${a.range})</div>`;
             });
         }
 
@@ -551,7 +629,7 @@
             const leftPts = [];
             const rightPts = [];
             projection.forEach(p => {
-                const distancePixels = (p.range / 20.0) * rMax;
+                const distancePixels = (p.range / CFG.MAX_RANGE_KM) * rMax;
                 const leftAngleRad  = (p.az - p.cone_half_angle - 90) * Math.PI / 180.0;
                 const rightAngleRad = (p.az + p.cone_half_angle - 90) * Math.PI / 180.0;
                 leftPts.push({ x: cx + distancePixels * Math.cos(leftAngleRad), y: cy + distancePixels * Math.sin(leftAngleRad) });
@@ -573,7 +651,7 @@
             ctx.beginPath();
             ctx.moveTo(cx, cy);
             projection.forEach(p => {
-                const distancePixels = (p.range / 20.0) * rMax;
+                const distancePixels = (p.range / CFG.MAX_RANGE_KM) * rMax;
                 const angleRad = (p.az - 90) * Math.PI / 180.0;
                 ctx.lineTo(cx + distancePixels * Math.cos(angleRad), cy + distancePixels * Math.sin(angleRad));
             });
@@ -582,7 +660,7 @@
             ctx.fillStyle = "#d8b4fe";
             ctx.font = "10px 'Courier New', monospace";
             projection.forEach(p => {
-                const distancePixels = (p.range / 20.0) * rMax;
+                const distancePixels = (p.range / CFG.MAX_RANGE_KM) * rMax;
                 const angleRad = (p.az - 90) * Math.PI / 180.0;
                 const x = cx + distancePixels * Math.cos(angleRad);
                 const y = cy + distancePixels * Math.sin(angleRad);
@@ -593,14 +671,65 @@
             });
         }
 
+        // spinning marker at each active ROTATION alert -- same function
+        // as templates/index.html's, ported here so the standalone demo
+        // stays a faithful copy of the real UI's canvas rendering
+        function drawRotationMarkers(ctx, alerts, nowMs) {
+            if (!alerts) return;
+            const rotationAlerts = alerts.filter(a => a.type === "ROTATION");
+            if (rotationAlerts.length === 0) return;
+
+            rotationAlerts.forEach(a => {
+                const az = parseFloat(a.az);
+                const rangeKm = parseFloat(a.range);
+                if (isNaN(az) || isNaN(rangeKm)) return;
+
+                const distancePixels = (rangeKm / CFG.MAX_RANGE_KM) * rMax;
+                const angleRad = (az - 90) * Math.PI / 180.0;
+                const x = cx + distancePixels * Math.cos(angleRad);
+                const y = cy + distancePixels * Math.sin(angleRad);
+
+                const spinDir = a.rotation_sense === "ccw" ? -1 : 1;
+                const spinAngle = (nowMs / 400) * spinDir;
+
+                const pulse = 0.5 + 0.5 * Math.sin(nowMs / 250);
+                ctx.beginPath();
+                ctx.arc(x, y, 14 + pulse * 4, 0, 2 * Math.PI);
+                ctx.strokeStyle = `rgba(236,72,153,${0.25 + pulse * 0.35})`;
+                ctx.lineWidth = 2;
+                ctx.stroke();
+
+                ctx.save();
+                ctx.translate(x, y);
+                ctx.rotate(spinAngle);
+                ctx.strokeStyle = "#ec4899";
+                ctx.fillStyle = "#ec4899";
+                ctx.lineWidth = 2.5;
+                ctx.beginPath();
+                ctx.arc(0, 0, 10, 0, Math.PI * 1.5);
+                ctx.stroke();
+                const tipAngle = Math.PI * 1.5;
+                const tipX = 10 * Math.cos(tipAngle);
+                const tipY = 10 * Math.sin(tipAngle);
+                ctx.beginPath();
+                ctx.moveTo(tipX, tipY);
+                ctx.lineTo(tipX - 5, tipY - 3);
+                ctx.lineTo(tipX - 2, tipY + 5);
+                ctx.closePath();
+                ctx.fill();
+                ctx.restore();
+            });
+        }
+
         function renderFrame() {
             const data = state;
+            const nowMs = performance.now();
 
             ctx.clearRect(0, 0, 800, 800);
 
             data.returns.forEach(pt => {
                 let angleRad       = (pt[0] - 90) * Math.PI / 180.0;
-                let distancePixels = (pt[1] / 20.0) * rMax;
+                let distancePixels = (pt[1] / CFG.MAX_RANGE_KM) * rMax;
                 ctx.fillStyle = getColorFromStrength(pt[2]);
                 ctx.beginPath();
                 ctx.arc(
@@ -620,6 +749,7 @@
             ctx.stroke();
 
             drawStormCone(ctx, data.storm_track);
+            drawRotationMarkers(ctx, data.alerts, nowMs);
 
             updateSidebar(data);
             requestAnimationFrame(renderFrame);
