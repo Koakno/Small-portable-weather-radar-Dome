@@ -523,6 +523,22 @@ def _compute_storm_track(returns, history):
     }
 
 
+def _unfiltered_reflectivity(sweep, max_range_km):
+    gates = []
+    for radial in sweep:
+        ref = radial["moments"].get("REF") or radial["moments"].get("REFH")
+        if not ref:
+            continue
+        az = round(float(radial["header"].get("az_angle", 0.0)) % 360.0, 2)
+        for index, dbz in enumerate(ref["values"]):
+            distance = ref["first_gate_km"] + index * ref["gate_width_km"]
+            if distance > max_range_km:
+                break
+            if dbz is not None and math.isfinite(dbz):
+                gates.append([az, round(distance, 3), dbz])
+    return gates
+
+
 def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event):
     """Runs in its own OS process (via multiprocessing), not a thread.
 
@@ -576,6 +592,10 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
                     "dual_pol": dual,
                     "volume_file": name,
                     "last_scan_utc": datetime.now(timezone.utc).isoformat(),
+                    "_nexrad_reflectivity": {
+                        "volume_file": name,
+                        "gates": _unfiltered_reflectivity(sweep, max_range_km),
+                    },
                     "volume_age_sec": 0.0,
                     "current_azimuth": sweep[-1]["header"].get("az_angle", 0.0),
                     "selected_elevation_number": el_num,

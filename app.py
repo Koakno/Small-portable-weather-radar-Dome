@@ -29,7 +29,8 @@ def allow_sw_root_scope(response):
 def index():
     max_range = config.NEXRAD_MAX_RANGE_KM if config.RADAR_SOURCE.lower() == 'nexrad' else config.MAX_RANGE_KM
     view_range = getattr(config, 'NEXRAD_VIEW_RANGE_KM', max_range) if config.RADAR_SOURCE.lower() == 'nexrad' else max_range
-    return render_template('index.html', max_range=max_range, view_range=view_range)
+    return render_template('index.html', max_range=max_range, view_range=view_range,
+                           reflectivity_cutoff=round(config.SIGNAL_THRESHOLD * 80.0, 10))
 
 @app.route('/api/telemetry')
 def telemetry():
@@ -37,6 +38,7 @@ def telemetry():
         return jsonify({"error": "Scanner system context offline"}), 500
 
     data = dict(scanner_instance.state)
+    data.pop('_nexrad_reflectivity', None)
 
     # NOAA alerts are a separate thread/device (see noaa_wx.py) but get
     # merged into the same alerts feed the UI already renders, tagged
@@ -46,3 +48,11 @@ def telemetry():
         data["alerts"] = noaa_instance.state["alerts"] + data.get("alerts", [])
 
     return jsonify(data)
+
+
+@app.route('/api/nexrad/reflectivity')
+def nexrad_reflectivity():
+    snapshot = scanner_instance.state.get('_nexrad_reflectivity') if scanner_instance else None
+    if snapshot is None:
+        return jsonify({"error": "No NEXRAD reflectivity scan available"}), 404
+    return jsonify(snapshot)
