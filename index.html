@@ -76,6 +76,17 @@
 
         .status-on  { color: #4ade80; font-weight: bold; }
         .status-off { color: #f87171; font-weight: bold; }
+
+        #sidebar summary.widget-title {
+            color: #aebbd0;
+            cursor: pointer;
+            margin-bottom: 0;
+            min-height: 32px;
+            padding: 8px 0;
+        }
+        #sidebar summary.widget-title:hover { color: #e2e8f0; }
+        #sidebar summary.widget-title:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
+        #sidebar details[open] > summary.widget-title { margin-bottom: 8px; }
     </style>
 </head>
 <body>
@@ -484,6 +495,34 @@
         drawRadarScopeGrid();
         setInterval(fetchTelemetry, 200);
         requestAnimationFrame(renderFrame);
+
+        const sectionTitles = document.querySelectorAll('#sidebar .widget-title:not(summary)');
+        sectionTitles.forEach((title, index) => {
+            const section = document.createElement('details');
+            section.open = true;
+            const summary = document.createElement('summary');
+            summary.className = title.className;
+            summary.id = title.id || `sidebar-section-title-${index}`;
+            summary.append(...title.childNodes);
+            section.append(summary);
+
+            if (title.tagName === 'CAPTION') {
+                const table = title.parentElement;
+                table.setAttribute('aria-labelledby', summary.id);
+                title.remove();
+                table.before(section);
+                section.append(table);
+                return;
+            }
+
+            // Keep the product and cutoff controls available outside the legend disclosure.
+            const content = [];
+            for (let row = title.nextElementSibling; row; row = row.nextElementSibling) {
+                if (!row.matches('#radarProduct, #reflectivityFilter, #productStatus')) content.push(row);
+            }
+            title.replaceWith(section);
+            section.append(...content);
+        });
     </script>
 </body>
 </html>
