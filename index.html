@@ -61,6 +61,30 @@
         .color-row { display: flex; align-items: center; font-size: 11px; height: 16px; }
         .color-box { width: 30px; height: 100%; margin-right: 10px; border-radius: 1px; }
 
+        .reflectivity-filter[hidden] { display: none; }
+        #reflectivityStatus { margin: 8px 0 0; color: #cbd5e1; font-size: 12px; }
+        .reflectivity-filter-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px 14px;
+            font-size: 13px;
+        }
+        .reflectivity-filter-controls label { display: inline-flex; align-items: center; gap: 7px; }
+        .reflectivity-filter-controls input[type="number"] {
+            width: 8ch;
+            min-height: 36px;
+            padding: 4px;
+            border: 1px solid #344155;
+            border-radius: 4px;
+            background: #0e1117;
+            color: #e2e8f0;
+            font: inherit;
+        }
+        .reflectivity-filter-controls input:disabled { opacity: 0.6; }
+        .reflectivity-filter-controls input:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
+        .reflectivity-filter-controls input[type="checkbox"] { width: 16px; height: 16px; accent-color: #38bdf8; }
+
         .alert-item {
             padding: 6px 10px;
             border-radius: 3px;
@@ -96,6 +120,14 @@
                 <div class="color-row"><div class="color-box" style="background:#00cc00"></div><span>10 - 30 Light Rain</span></div>
                 <div class="color-row"><div class="color-box" style="background:#00ffff"></div><span>&lt; 10 Clear Air</span></div>
             </div>
+        </div>
+
+        <div class="widget reflectivity-filter" id="reflectivityFilter" hidden>
+            <div class="reflectivity-filter-controls">
+                <label>Minimum dBZ <input type="number" id="reflectivityCutoff" step="any" value="{{ reflectivity_cutoff }}"></label>
+                <label><input type="checkbox" id="noReflectivityCutoff"> No cutoff</label>
+            </div>
+            <p id="reflectivityStatus" role="status"></p>
         </div>
 
         <div class="widget">
@@ -135,6 +167,24 @@
         const radarCanvas = document.getElementById('radarCanvas');
         const gctx = gridCanvas.getContext('2d');
         const ctx = radarCanvas.getContext('2d');
+        const reflectivityFilter = document.getElementById('reflectivityFilter');
+        const reflectivityLegend = document.getElementById('reflectivityLegend');
+        const cutoffInput = document.getElementById('reflectivityCutoff');
+        const noCutoff = document.getElementById('noReflectivityCutoff');
+        const reflectivityStatus = document.getElementById('reflectivityStatus');
+        const defaultCutoff = cutoffInput.valueAsNumber;
+        let reflectivityCutoff = defaultCutoff;
+        let reflectivitySnapshot = null;
+        let reflectivityLoading = false;
+        let reflectivityRetryAt = 0;
+        let filteredReflectivity = null;
+
+        const cutoffCache = document.createElement('canvas');
+        cutoffCache.width = radarCanvas.width;
+        cutoffCache.height = radarCanvas.height;
+        const cutoffCtx = cutoffCache.getContext('2d');
+        let cachedCutoffPoints = null;
+
         const cx = 400, cy = 400, rMax = 380;
         // was hardcoded to 20 in 5 places below -- now driven by the
         // same config.MAX_RANGE_KM the server renders into the page,
@@ -323,15 +373,120 @@
 
 
 
+        function drawCutoffPoints(returns) {
+            if (cachedCutoffPoints !== returns) {
+                cutoffCtx.clearRect(0, 0, cutoffCache.width, cutoffCache.height);
+                const colorFromStrength = typeof getNexradReflectivityColor === 'function'
+                    ? getNexradReflectivityColor : getColorFromStrength;
+                for (const [az, range, strength] of returns) {
+                    const angle = (az - 90) * Math.PI / 180;
+                    const radius = range * rMax / MAX_RANGE_KM;
+                    cutoffCtx.fillStyle = colorFromStrength(strength);
+                    cutoffCtx.beginPath();
+                    cutoffCtx.arc(cx + radius * Math.cos(angle), cy + radius * Math.sin(angle), 4, 0, 2 * Math.PI);
+                    cutoffCtx.fill();
+                }
+                cachedCutoffPoints = returns;
+            }
+            ctx.drawImage(cutoffCache, 0, 0);
+        }
+
+        function applyReflectivityCutoff(data) {
+            if (data.source !== 'NEXRAD') return data;
+            const volume = data.volume_file;
+            const adjusted = reflectivityCutoff !== defaultCutoff;
+            const useRaw = adjusted && volume && reflectivitySnapshot?.volume_file === volume;
+            let returns = data.returns;
+            if (useRaw) {
+                if (filteredReflectivity?.volume !== volume || filteredReflectivity.cutoff !== reflectivityCutoff) {
+                    returns = reflectivitySnapshot.gates
+                        .filter(gate => reflectivityCutoff === null || gate[2] >= reflectivityCutoff)
+                        .map(([az, range, dbz]) => [az, range, dbz / 80]);
+                    filteredReflectivity = {volume, cutoff: reflectivityCutoff, returns};
+                } else {
+                    returns = filteredReflectivity.returns;
+                }
+            }
+
+            const gateLabel = returns.length === 1 ? 'gate' : 'gates';
+            let status = `${returns.length.toLocaleString()} ${gateLabel} shown`;
+            if (!volume) {
+                status = data.error ? 'Unable to load NEXRAD data.' : 'Waiting for a NEXRAD scan.';
+            } else if (adjusted && !useRaw) {
+                status = reflectivityRetryAt ? 'Gate data unavailable. Showing the default cutoff.'
+                    : 'Loading reflectivity gates. Showing the default cutoff.';
+            }
+            if (reflectivityStatus.textContent !== status) reflectivityStatus.textContent = status;
+
+            if (!useRaw) return data;
+            if (data.reflectivity_gate_spacing && typeof drawNexradReflectivityCells === 'function') {
+                // Let the cell renderer cache this drawing by the filtered gate array.
+                return {...data, volume_file: null, returns};
+            }
+
+            drawCutoffPoints(returns);
+            return {...data, returns: []};
+        }
+
         // fetch and render are decoupled -- telemetry polls every 200ms,
         // canvas redraws every rAF, so a slow fetch doesn't stutter the draw
         let latestData = null;
+
+        async function loadReflectivityGates(data) {
+            const volume = data?.volume_file;
+            if (reflectivityFilter.hidden || !volume ||
+                reflectivityCutoff === defaultCutoff || reflectivitySnapshot?.volume_file === volume ||
+                reflectivityLoading || Date.now() < reflectivityRetryAt) return;
+
+            reflectivityLoading = true;
+            try {
+                const response = await fetch('/api/nexrad/reflectivity', {cache: 'no-store'});
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const snapshot = await response.json();
+                if (!snapshot.volume_file || !Array.isArray(snapshot.gates)) {
+                    throw new Error('Invalid reflectivity snapshot');
+                }
+                reflectivitySnapshot = snapshot;
+                reflectivityRetryAt = 0;
+            } catch (error) {
+                reflectivityRetryAt = Date.now() + 5000;
+                console.error('Unable to load reflectivity gates:', error);
+            } finally {
+                reflectivityLoading = false;
+            }
+        }
+
+        cutoffInput.addEventListener('input', () => {
+            if (!Number.isFinite(cutoffInput.valueAsNumber)) return;
+            reflectivityCutoff = cutoffInput.valueAsNumber;
+            loadReflectivityGates(latestData);
+        });
+        cutoffInput.addEventListener('change', () => {
+            if (!Number.isFinite(cutoffInput.valueAsNumber)) cutoffInput.value = reflectivityCutoff;
+        });
+        noCutoff.addEventListener('change', () => {
+            cutoffInput.disabled = noCutoff.checked;
+            if (!Number.isFinite(cutoffInput.valueAsNumber)) cutoffInput.value = reflectivityCutoff ?? defaultCutoff;
+            reflectivityCutoff = noCutoff.checked ? null : cutoffInput.valueAsNumber;
+            loadReflectivityGates(latestData);
+        });
+
+        function updateReflectivityFilter(data) {
+            reflectivityFilter.hidden = data?.source !== 'NEXRAD' ||
+                Boolean(reflectivityLegend?.hidden);
+            loadReflectivityGates(data);
+        }
+
+        document.getElementById('radarProduct')?.addEventListener('click', () => {
+            updateReflectivityFilter(latestData);
+        });
 
         async function fetchTelemetry() {
             try {
                 let response = await fetch('/api/telemetry');
                 latestData = await response.json();
                 updateSidebar(latestData);
+                updateReflectivityFilter(latestData);
             } catch (e) {
                 console.error("Communication loss with local radar telemetry API:", e);
             }
@@ -454,6 +609,9 @@
 
                 ctx.clearRect(0, 0, 800, 800);
                 drawOfflineMap(ctx, currentLon, currentLat, cx, cy, rMax);
+            }
+            if (latestData && !reflectivityLegend?.hidden) {
+                const data = applyReflectivityCutoff(latestData);
 
                 data.returns.forEach(pt => {
                     let angleRad       = (pt[0] - 90) * Math.PI / 180.0;
