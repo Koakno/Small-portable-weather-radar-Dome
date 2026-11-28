@@ -16,6 +16,7 @@
         }
         #radar-container {
             flex: 1;
+            min-width: 62px; /* Keep the arrow inside the radar on narrow screens. */
             position: relative;
             background: radial-gradient(circle, #111318 0%, #07080a 100%);
             border: 1px solid #232936;
@@ -25,6 +26,24 @@
             justify-content: center;
         }
         canvas { position: absolute; max-width: 95%; max-height: 95%; }
+        .sidebar-toggle {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            z-index: 1;
+            display: grid;
+            place-items: center;
+            width: 40px;
+            height: 40px;
+            border: 0;
+            border-radius: 4px;
+            background: transparent;
+            color: #cbd5e1;
+            cursor: pointer;
+        }
+        .sidebar-toggle:hover { background: #1f2633; color: #e2e8f0; }
+        .sidebar-toggle:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
+        .sidebar-toggle[aria-expanded="false"] svg { transform: rotate(180deg); }
         #sidebar {
             width: 380px;
             margin-left: 15px;
@@ -33,6 +52,7 @@
             gap: 12px;
             overflow-y: auto;
         }
+        #sidebar[hidden] { display: none; }
         .widget {
             background-color: #12141c;
             border: 1px solid #1f2430;
@@ -81,6 +101,11 @@
 <body>
 
     <div id="radar-container">
+        <button class="sidebar-toggle" id="sidebarToggle" type="button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sidebar" title="Hide sidebar">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m9 6 6 6-6 6" />
+            </svg>
+        </button>
         <canvas id="gridCanvas" width="800" height="800"></canvas>
         <canvas id="radarCanvas" width="800" height="800"></canvas>
     </div>
@@ -131,6 +156,17 @@
     </div>
 
     <script>
+        const sidebar = document.getElementById('sidebar');
+        const sidebarToggle = document.getElementById('sidebarToggle');
+        sidebarToggle.addEventListener('click', () => {
+            const expanded = sidebar.hidden;
+            const action = expanded ? 'Hide sidebar' : 'Show sidebar';
+            sidebar.hidden = !expanded;
+            sidebarToggle.setAttribute('aria-expanded', String(expanded));
+            sidebarToggle.setAttribute('aria-label', action);
+            sidebarToggle.title = action;
+        });
+
         const gridCanvas = document.getElementById('gridCanvas');
         const radarCanvas = document.getElementById('radarCanvas');
         const gctx = gridCanvas.getContext('2d');
