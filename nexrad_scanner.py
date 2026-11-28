@@ -30,6 +30,7 @@ import time
 import urllib.request
 import urllib.parse
 import zlib
+from collections import Counter
 from datetime import datetime, timezone, timedelta
 
 import config
@@ -359,6 +360,25 @@ def _decode_message1(buf: bytes, start: int, end: int):
             "moments": moments}
 
 
+def _reflectivity_gate_spacing(sweep):
+    """Share the usual [range km, azimuth degrees] pair across the sweep."""
+    spacing_by_azimuth = {}
+    for radial in sweep:
+        ref = radial["moments"].get("REF") or radial["moments"].get("REFH")
+        if ref:
+            header = radial["header"]
+            az = round(float(header.get("az_angle", 0.0)) % 360.0, 2)
+            # Message 1 uses legacy one-degree sampling and has no spacing code.
+            spacing_by_azimuth[az] = (ref["gate_width_km"], header.get("az_spacing", 1.0))
+    if not spacing_by_azimuth:
+        return None
+
+    spacing = Counter(spacing_by_azimuth.values()).most_common(1)[0][0]
+    return {"spacing": spacing, "overrides": [
+        (az, *pair) for az, pair in spacing_by_azimuth.items() if pair != spacing
+    ]}
+
+
 def _strength_from_dbz(dbz):
     if dbz is None or not math.isfinite(dbz):
         return 0.0
@@ -575,6 +595,7 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
                     "spectrum_width": spectrum,
                     "dual_pol": dual,
                     "volume_file": name,
+                    "reflectivity_gate_spacing": _reflectivity_gate_spacing(sweep),
                     "last_scan_utc": datetime.now(timezone.utc).isoformat(),
                     "volume_age_sec": 0.0,
                     "current_azimuth": sweep[-1]["header"].get("az_angle", 0.0),

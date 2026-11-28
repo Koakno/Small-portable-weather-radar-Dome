@@ -141,6 +141,12 @@
         // so changing that setting doesn't silently mis-plot every echo
         const MAX_RANGE_KM = {{ max_range }};
 
+        const reflectivityCache = document.createElement('canvas');
+        reflectivityCache.width = radarCanvas.width;
+        reflectivityCache.height = radarCanvas.height;
+        const reflectivityCtx = reflectivityCache.getContext('2d');
+        let cachedReflectivityVolume = null;
+
         // Offscreen canvas caches the map render so it only
         // redraws when GPS position changes, not every 200ms frame
         const mapCache = document.createElement('canvas');
@@ -385,6 +391,68 @@
             });
         }
 
+        function addReflectivityCell(path, angle, range, rangeSpacing, azimuthSpacing) {
+            const pixelsPerKm = rMax / MAX_RANGE_KM;
+            const inner = Math.max(0, range - rangeSpacing / 2) * pixelsPerKm;
+            const outer = Math.min(MAX_RANGE_KM, range + rangeSpacing / 2) * pixelsPerKm;
+            const halfAngle = azimuthSpacing * Math.PI / 360;
+            const start = angle - halfAngle;
+            const end = angle + halfAngle;
+            path.moveTo(cx + outer * Math.cos(start), cy + outer * Math.sin(start));
+            path.arc(cx, cy, outer, start, end);
+            path.lineTo(cx + inner * Math.cos(end), cy + inner * Math.sin(end));
+            if (inner > 0) path.arc(cx, cy, inner, end, start, true);
+            path.closePath();
+        }
+
+        function fillReflectivityCells(paths) {
+            for (const [color, path] of paths) {
+                reflectivityCtx.fillStyle = color;
+                reflectivityCtx.fill(path);
+            }
+            paths.clear();
+        }
+
+        function drawNexradReflectivityCells(data) {
+            const geometry = data.reflectivity_gate_spacing;
+            if (data.source !== 'NEXRAD' || !geometry) return false;
+
+            const volume = data.volume_file || data.returns;
+            if (cachedReflectivityVolume !== volume) {
+                reflectivityCtx.clearRect(0, 0, reflectivityCache.width, reflectivityCache.height);
+                // Use the NEXRAD palette when the separate display fixes are present.
+                const colorFromStrength = typeof getNexradReflectivityColor === 'function'
+                    ? getNexradReflectivityColor : getColorFromStrength;
+                const spacingOverrides = new Map(geometry.overrides?.map(([az, ...spacing]) => [az, spacing]));
+                const paths = new Map();
+                let cellsInBatch = 0;
+                for (const [az, range, strength] of data.returns) {
+                    const angle = (az - 90) * Math.PI / 180;
+                    const color = colorFromStrength(strength);
+                    const [rangeSpacing, azimuthSpacing] = spacingOverrides.get(az) ?? geometry.spacing ?? [];
+                    if (rangeSpacing > 0 && azimuthSpacing > 0) {
+                        if (!paths.has(color)) paths.set(color, new Path2D());
+                        addReflectivityCell(paths.get(color), angle, range, rangeSpacing, azimuthSpacing);
+                        // Bound the canvas fill work for large volumes.
+                        if (++cellsInBatch === 256) {
+                            fillReflectivityCells(paths);
+                            cellsInBatch = 0;
+                        }
+                    } else {
+                        const radius = range * rMax / MAX_RANGE_KM;
+                        reflectivityCtx.fillStyle = color;
+                        reflectivityCtx.beginPath();
+                        reflectivityCtx.arc(cx + radius * Math.cos(angle), cy + radius * Math.sin(angle), 4, 0, 2 * Math.PI);
+                        reflectivityCtx.fill();
+                    }
+                }
+                fillReflectivityCells(paths);
+                cachedReflectivityVolume = volume;
+            }
+            ctx.drawImage(reflectivityCache, 0, 0);
+            return true;
+        }
+
         // projected storm track cone -- wedge + waypoint dots, using
         // az/range already reprojected relative to the radar's current site
         function drawStormCone(ctx, track) {
@@ -455,7 +523,8 @@
                 ctx.clearRect(0, 0, 800, 800);
                 drawOfflineMap(ctx, currentLon, currentLat, cx, cy, rMax);
 
-                data.returns.forEach(pt => {
+                const pointReturns = drawNexradReflectivityCells(data) ? [] : data.returns;
+                pointReturns.forEach(pt => {
                     let angleRad       = (pt[0] - 90) * Math.PI / 180.0;
                     let distancePixels = (pt[1] / MAX_RANGE_KM) * rMax;
                     ctx.fillStyle = getColorFromStrength(pt[2]);
