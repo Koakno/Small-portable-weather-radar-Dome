@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import bz2
 import gzip
+import json
 import math
 import multiprocessing as mp
 import queue as _queue
@@ -31,6 +32,7 @@ import urllib.request
 import urllib.parse
 import zlib
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
 import config
 try:
@@ -41,12 +43,7 @@ except ImportError:
 TGFTP_ROOT = "https://tgftp.nws.noaa.gov/data/radar/nexrad_level2"
 AWS_ROOT = "https://unidata-nexrad-level2.s3.amazonaws.com"
 
-RADAR_LOCATION = {
-    "KIND": (39.7079, -86.2804, 241.0),
-    "KLOT": (41.6044, -88.0847, 205.0),
-    "KIWX": (41.3588, -85.7000, 293.0),
-    "KILX": (40.1500, -89.3367, 177.0),
-}
+_NOAA_RADAR_SITES = json.loads(Path(__file__).with_name("nexrad_sites.json").read_text())["sites"]
 
 CTM_HEADER_SIZE = 12
 AR2_BLOCKSIZE = 2432
@@ -208,6 +205,23 @@ def _msg31_header(buf: bytes, start: int):
     }
 
 
+def _valid_coordinates(lat, lon):
+    return (isinstance(lat, (int, float)) and -90 <= lat <= 90
+            and isinstance(lon, (int, float)) and -180 <= lon <= 180)
+
+
+def _decode_volume_location(buf: bytes, ptr: int):
+    # Message 31 RVOL, WSR-88D RDA/RPG ICD Table XVII-E.
+    if ptr + 20 > len(buf) or buf[ptr:ptr + 4] != b"RVOL":
+        return None
+    size, lat, lon, height = struct.unpack_from(">H2xffh", buf, ptr + 4)
+    if size < 20 or ptr + size > len(buf):
+        return None
+    if not _valid_coordinates(lat, lon) or (lat == 0 and lon == 0):
+        return None
+    return {"lat": lat, "lon": lon, "alt": height if -100 <= height <= 12000 else None}
+
+
 def _decode_data_block(buf: bytes, msg_start: int, ptr: int):
     pos = msg_start + ptr
     if pos < 0 or pos + 28 > len(buf):
@@ -264,8 +278,8 @@ def _decompress_msg31(buf: bytes, h: dict, msg_end: int) -> bytes:
     return prefix + body
 
 
-def decode_level2(raw: bytes, max_range_km: float = 230.0):
-    """Decode Message 31/1 radials into compact Python dictionaries."""
+def decode_level2(raw: bytes, max_range_km: float = 230.0, *, site_metadata=None):
+    """Decode Message 31/1 radials and optionally collect the first valid RVOL location."""
     buf = _decode_container(raw)
     # If the volume header survived decompression, strip it before message scan.
     off = 24 if buf.startswith((b"ARCHIVE2", b"AR2V")) else 0
@@ -291,17 +305,16 @@ def decode_level2(raw: bytes, max_range_km: float = 230.0):
                 h = _msg31_header(buf, hdr["msg_start"])
                 if h:
                     h["msg_start"] = hdr["msg_start"]
-                    # Pointer table length is determined by block count.
-                    p0 = hdr["msg_start"] + 32
-                    h["pointers"] = list(struct.unpack_from(f">{min(h['num_blocks'], 10)}I", buf, p0))
                     normalized = _decompress_msg31(buf, h, msg_end)
-                    # Rebase pointer parsing against normalized payload.
-                    nh = dict(h)
-                    nh["msg_start"] = 0
-                    nh["pointers"] = h["pointers"]
+                    h["pointers"] = list(struct.unpack_from(f">{min(h['num_blocks'], 10)}I", normalized, 32))
+                    blocks_start = 32 + 4 * len(h["pointers"])
                     moments = {}
-                    for ptr in h["pointers"][:h["num_blocks"]]:
+                    for ptr in h["pointers"]:
                         if ptr:
+                            if site_metadata is not None and not site_metadata and ptr >= blocks_start:
+                                location = _decode_volume_location(normalized, ptr)
+                                if location is not None:
+                                    site_metadata.update(site=h["stid"], location=location)
                             db = _decode_data_block(normalized, 0, ptr)
                             if db:
                                 moments[db["name"]] = db
@@ -543,7 +556,8 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
                 out_queue.put({"type": "waiting", "volume_file": name})
             else:
                 raw = _http(url)
-                radials = decode_level2(raw, max_range_km)
+                site_metadata = {}
+                radials = decode_level2(raw, max_range_km, site_metadata=site_metadata)
                 returns, velocity, spectrum, dual, el_num, sweep = _build_products(radials, max_range_km)
                 if not sweep:
                     raise RuntimeError("NEXRAD volume contained no decodable Message 31/1 radial sweep")
@@ -574,6 +588,7 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
                     "velocity": velocity,
                     "spectrum_width": spectrum,
                     "dual_pol": dual,
+                    "radar_location": site_metadata.get("location") if site_metadata.get("site") == site else None,
                     "volume_file": name,
                     "last_scan_utc": datetime.now(timezone.utc).isoformat(),
                     "volume_age_sec": 0.0,
@@ -602,10 +617,12 @@ class NexradScanner(threading.Thread):
         self.site = site.upper()
         self.poll_seconds = max(5, int(poll_seconds))
         self.max_range_km = float(max_range_km)
-        lat, lon, alt = RADAR_LOCATION.get(self.site, (config.MANUAL_LAT, config.MANUAL_LON, config.MANUAL_ALT))
+        self._map_center_mode = getattr(config, "MAP_CENTER_MODE", "manual").lower()
+        self._directory_location = _NOAA_RADAR_SITES.get(self.site)
         if USBGPSInterface is not None:
             self.gps = USBGPSInterface()
-            self.gps.start() if getattr(config, "MAP_CENTER_MODE", "manual").lower() == "gps" else None
+            if self._map_center_mode == "gps":
+                self.gps.start()
         else:
             class _NoGPS:
                 lat = config.MANUAL_LAT
@@ -616,6 +633,7 @@ class NexradScanner(threading.Thread):
                 has_fix = False
                 def stop(self): pass
             self.gps = _NoGPS()
+        observer, source = self._observer_position()
         self.state = {
             "sweep_count": 0,
             "current_azimuth": 0.0,
@@ -624,11 +642,12 @@ class NexradScanner(threading.Thread):
             "spectrum_width": [],
             "dual_pol": [],
             "alerts": [],
-            # location is the observer/display center, NOT the NEXRAD site.
-            "location": {"lat": config.MANUAL_LAT, "lon": config.MANUAL_LON, "alt": config.MANUAL_ALT},
-            "observer_location": {"lat": config.MANUAL_LAT, "lon": config.MANUAL_LON, "alt": config.MANUAL_ALT},
-            "radar_location": {"lat": lat, "lon": lon, "alt": alt},
-            "map_center_mode": getattr(config, "MAP_CENTER_MODE", "manual"),
+            "location": observer or self._directory_location,
+            "observer_location": observer,
+            "observer_location_source": source,
+            "radar_location": self._directory_location,
+            "radar_location_known": self._directory_location is not None,
+            "map_center_mode": self._map_center_mode,
             "view_range_km": getattr(config, "NEXRAD_VIEW_RANGE_KM", 30.0),
             "system": {"sdr": False, "sdr_backend": "nexrad", "motor": False, "gps": False},
             "source": "NEXRAD",
@@ -652,10 +671,28 @@ class NexradScanner(threading.Thread):
         self._stop_event = mp.Event()
         self._worker = None
 
+    def _observer_position(self):
+        if self._map_center_mode == "radar":
+            return None, None
+        if self._map_center_mode == "gps" and self.gps.has_fix:
+            lat, lon = self.gps.lat, self.gps.lon
+            if _valid_coordinates(lat, lon):
+                return {"lat": lat, "lon": lon, "alt": self.gps.alt}, "gps"
+        if _valid_coordinates(config.MANUAL_LAT, config.MANUAL_LON):
+            return {"lat": config.MANUAL_LAT, "lon": config.MANUAL_LON, "alt": config.MANUAL_ALT}, "manual"
+        return None, None
+
     def _apply_worker_result(self, msg):
         kind = msg.get("type")
         if kind == "volume":
-            self.state.update({k: v for k, v in msg.items() if k != "type"})
+            radar = msg.get("radar_location") or self._directory_location
+            update = {k: v for k, v in msg.items() if k != "type"}
+            update.update(
+                radar_location=radar,
+                radar_location_known=radar is not None,
+                location=self.state["observer_location"] or radar,
+            )
+            self.state.update(update)
             self.state["sweep_count"] = self.state["sweep_count"] + 1
             self.state.pop("error", None)
         elif kind == "waiting":
@@ -683,14 +720,13 @@ class NexradScanner(threading.Thread):
         while self.running:
             # GPS/observer bookkeeping is cheap and I/O-bound, not CPU-bound
             # -- safe to keep in this thread.
-            if getattr(config, "MAP_CENTER_MODE", "manual").lower() == "gps" and self.gps.has_fix:
-                observer = {"lat": self.gps.lat, "lon": self.gps.lon, "alt": self.gps.alt}
-                gps_ok = True
-            else:
-                observer = {"lat": config.MANUAL_LAT, "lon": config.MANUAL_LON, "alt": config.MANUAL_ALT}
-                gps_ok = bool(getattr(self.gps, "has_fix", False))
-            self.state["observer_location"] = observer
-            self.state["location"] = dict(observer)
+            gps_ok = bool(self.gps.has_fix)
+            observer, source = self._observer_position()
+            self.state.update({
+                "observer_location": observer,
+                "observer_location_source": source,
+                "location": observer or self.state["radar_location"],
+            })
             self.state["system"]["gps"] = gps_ok
             self.state["speed_mph"] = float(getattr(self.gps, "speed_mph", 0.0))
             self.state["course_deg"] = float(getattr(self.gps, "course_deg", 0.0))

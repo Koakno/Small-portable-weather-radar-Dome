@@ -83,6 +83,7 @@ class RadarScanner(threading.Thread):
                 "lon": config.MANUAL_LON,
                 "alt": config.MANUAL_ALT
             },
+            "observer_location_source": "manual",
             "alerts":                [],
             "unconfirmed_positions": 0,
             "speed_mph":             0.0,
@@ -422,9 +423,7 @@ class RadarScanner(threading.Thread):
         self.state["system"]["sdr"] = self.sdr.connect()
         self.state["system"]["sdr_backend"] = self.sdr.backend
 
-        gps_connected = self.gps.connect()
-        self.state["system"]["gps"] = gps_connected
-        if gps_connected:
+        if self.gps.connect():
             self.gps.start()
 
         if self.state["system"]["motor"]:
@@ -433,12 +432,16 @@ class RadarScanner(threading.Thread):
         history_buffer = deque(maxlen=360 // config.AZIMUTH_STEP)
 
         while self.running:
-            self.state["location"] = {
-                "lat": self.gps.lat,
-                "lon": self.gps.lon,
-                "alt": self.gps.alt
-            }
-            self.state["system"]["gps"] = self.gps.connected and self.gps.has_fix
+            gps_locked = bool(self.gps.connected and self.gps.has_fix)
+            if gps_locked:
+                location = {"lat": self.gps.lat, "lon": self.gps.lon, "alt": self.gps.alt}
+            else:
+                location = {"lat": config.MANUAL_LAT, "lon": config.MANUAL_LON, "alt": config.MANUAL_ALT}
+            self.state.update({
+                "location": location,
+                "observer_location_source": "gps" if gps_locked else "manual",
+            })
+            self.state["system"]["gps"] = gps_locked
             self.state["speed_mph"] = self.gps.speed_mph
 
             self.maybe_transmit_id()

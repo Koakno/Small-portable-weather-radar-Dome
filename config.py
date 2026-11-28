@@ -135,9 +135,9 @@ NEXRAD_SITE = "KIND"
 NEXRAD_POLL_SECONDS = 30
 NEXRAD_MAX_RANGE_KM = 230.0
 
-# Display/map center is independent of the NEXRAD radar site.
-# "manual" = MANUAL_LAT/MANUAL_LON; "gps" = live USB GPS with
-# manual coordinates used as a fallback when there is no fix.
+# NEXRAD observer location: "manual" = MANUAL_LAT/MANUAL_LON,
+# "gps" = USB GPS with a manual fallback, "radar" = no observer location.
+# With no observer coordinates, all NEXRAD products center on the radar site.
 MAP_CENTER_MODE = "gps"
 NEXRAD_VIEW_RANGE_KM = 100.0
 

@@ -49,6 +49,14 @@
             border-bottom: 1px solid #1f2430;
             padding-bottom: 4px;
         }
+        .location-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        .location-table caption { text-align: left; }
+        .location-table th, .location-table td { padding: 3px 0 3px 8px; text-align: right; }
+        .location-table thead th { padding-bottom: 6px; vertical-align: top; }
+        .location-table tbody th { padding-left: 0; text-align: left; font-weight: normal; }
+        .location-note { display: block; font-size: 12px; color: #cbd5e1; font-weight: normal; }
+        .location-note:empty { display: none; }
+
         .metric-row {
             display: flex;
             justify-content: space-between;
@@ -116,10 +124,19 @@
         </div>
 
         <div class="widget">
-            <div class="widget-title">GPS Coordinates (NMEA)</div>
-            <div class="metric-row"><span>Latitude:</span><span class="metric-val" id="lblLat">-</span></div>
-            <div class="metric-row"><span>Longitude:</span><span class="metric-val" id="lblLon">-</span></div>
-            <div class="metric-row"><span>Altitude:</span><span class="metric-val" id="lblAlt">-</span></div>
+            <table class="location-table">
+                <caption class="widget-title">Coordinates</caption>
+                <thead><tr>
+                    <td></td>
+                    <th scope="col">Observer location<span class="location-note" id="lblObserverSource"></span></th>
+                    <th scope="col" data-radar-coordinate hidden>Radar site<span class="location-note" id="lblRadarSite"></span></th>
+                </tr></thead>
+                <tbody>
+                    <tr><th scope="row">Latitude</th><td class="metric-val" id="lblLat">—</td><td class="metric-val" id="lblRadarLat" data-radar-coordinate hidden>—</td></tr>
+                    <tr><th scope="row">Longitude</th><td class="metric-val" id="lblLon">—</td><td class="metric-val" id="lblRadarLon" data-radar-coordinate hidden>—</td></tr>
+                    <tr><th scope="row">Altitude</th><td class="metric-val" id="lblAlt">—</td><td class="metric-val" id="lblRadarAlt" data-radar-coordinate hidden>—</td></tr>
+                </tbody>
+            </table>
         </div>
 
         <div class="widget">
@@ -135,6 +152,7 @@
         const radarCanvas = document.getElementById('radarCanvas');
         const gctx = gridCanvas.getContext('2d');
         const ctx = radarCanvas.getContext('2d');
+        const radarCoordinateCells = document.querySelectorAll('[data-radar-coordinate]');
         const cx = 400, cy = 400, rMax = 380;
         // was hardcoded to 20 in 5 places below -- now driven by the
         // same config.MAX_RANGE_KM the server renders into the page,
@@ -212,12 +230,10 @@
             mctx.clearRect(0, 0, 800, 800);
             if (!indianaMapData && !indianaRoadsData) return;
 
-            const cleanLon = parseFloat(carLon) || -86.1336;
-            const cleanLat = parseFloat(carLat) || 40.4864;
             const pixelsPerKm = rMax / MAX_RANGE_KM;
 
             const toPixel = (lon, lat) =>
-                mapLatLonToPixels(lon, lat, cleanLon, cleanLat, cx, cy, pixelsPerKm);
+                mapLatLonToPixels(lon, lat, carLon, carLat, cx, cy, pixelsPerKm);
 
             // Was testing only feature.geometry.coordinates[0][0] (the
             // ring's first vertex) to decide if a feature was on screen --
@@ -308,6 +324,7 @@
         // Composite cached map onto radar canvas
         // Only rebuilds the cache if position moved >0.001 degrees (~100m)
         function drawOfflineMap(ctx, carLon, carLat, centerX, centerY, rMax) {
+            if (!Number.isFinite(carLon) || !Number.isFinite(carLat)) return;
             const posChanged = cachedMapLat === null ||
                 Math.abs(carLat - cachedMapLat) > 0.001 ||
                 Math.abs(carLon - cachedMapLon) > 0.001;
@@ -322,6 +339,31 @@
         }
 
 
+
+        function formatDegrees(value, positive, negative) {
+            return Number.isFinite(value) ? `${Math.abs(value).toFixed(5)}° ${value >= 0 ? positive : negative}` : '—';
+        }
+
+        function showCoordinates(prefix, location) {
+            document.getElementById(`${prefix}Lat`).textContent = formatDegrees(location?.lat, 'N', 'S');
+            document.getElementById(`${prefix}Lon`).textContent = formatDegrees(location?.lon, 'E', 'W');
+            document.getElementById(`${prefix}Alt`).textContent = Number.isFinite(location?.alt) ? `${location.alt} m` : '—';
+        }
+
+        function updateLocations(data, isNexrad) {
+            const {observer_location: observer = data.location} = data;
+            showCoordinates('lbl', observer);
+            const source = data.observer_location_source;
+            document.getElementById('lblObserverSource').textContent =
+                source === 'gps' ? 'GPS' : source === 'manual' ? 'Manual settings' : observer ? '' : 'Unavailable';
+            for (const cell of radarCoordinateCells) cell.hidden = !isNexrad;
+            if (!isNexrad) return;
+
+            const radar = data.radar_location_known ? data.radar_location : null;
+            const site = data.radar_site || 'NEXRAD';
+            document.getElementById('lblRadarSite').textContent = radar ? site : `${site} · Coordinates unavailable`;
+            showCoordinates('lblRadar', radar);
+        }
 
         // fetch and render are decoupled -- telemetry polls every 200ms,
         // canvas redraws every rAF, so a slow fetch doesn't stutter the draw
@@ -340,11 +382,7 @@
         function updateSidebar(data) {
             document.getElementById('lblSweep').innerText = data.sweep_count;
             document.getElementById('lblAz').innerText = `${data.current_azimuth}°`;
-            const latHemi = data.location.lat >= 0 ? 'N' : 'S';
-            const lonHemi = data.location.lon >= 0 ? 'E' : 'W';
-            document.getElementById('lblLat').innerText = `${Math.abs(data.location.lat).toFixed(5)}° ${latHemi}`;
-            document.getElementById('lblLon').innerText = `${Math.abs(data.location.lon).toFixed(5)}° ${lonHemi}`;
-            document.getElementById('lblAlt').innerText = `${data.location.alt} m`;
+            updateLocations(data, data.source === 'NEXRAD');
 
             // Elevation display
             const elev = data.elevation_deg;
@@ -449,11 +487,10 @@
         function renderFrame() {
             if (latestData) {
                 const data = latestData;
-                const currentLon = data.location.lon || -86.1336;
-                const currentLat = data.location.lat || 40.4864;
+                const location = data.location ?? (data.source === 'NEXRAD' ? null : {lat: 40.4864, lon: -86.1336});
 
                 ctx.clearRect(0, 0, 800, 800);
-                drawOfflineMap(ctx, currentLon, currentLat, cx, cy, rMax);
+                drawOfflineMap(ctx, location?.lon, location?.lat, cx, cy, rMax);
 
                 data.returns.forEach(pt => {
                     let angleRad       = (pt[0] - 90) * Math.PI / 180.0;
