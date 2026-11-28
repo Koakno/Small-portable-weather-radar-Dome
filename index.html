@@ -57,6 +57,55 @@
         }
         .metric-val { color: #38bdf8; font-weight: bold; }
 
+        .product-picker {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-bottom: 10px;
+        }
+        .product-picker[hidden] { display: none; }
+        .product-picker button {
+            flex: 1 0 auto;
+            min-height: 36px;
+            padding: 4px 6px;
+            border: 1px solid #344155;
+            border-radius: 4px;
+            background: #12141c;
+            color: #cbd5e1;
+            font: inherit;
+            font-size: 14px;
+        }
+        .product-picker button[aria-pressed="true"] {
+            border-color: #38bdf8;
+            background: #183149;
+            color: #e0f2fe;
+        }
+        .product-picker button:focus-visible {
+            outline: 2px solid #7dd3fc;
+            outline-offset: 2px;
+        }
+        .velocity-legend {
+            --inbound-fast: #60a5fa;
+            --inbound: #2563eb;
+            --near-zero: #9ca9bc;
+            --outbound: #dc3f54;
+            --outbound-fast: #fb7185;
+        }
+        .spectrum-width-legend {
+            --width-0: #335a69;
+            --width-2: #397e87;
+            --width-4: #51a79b;
+            --width-6: #9dcc87;
+            --width-8: #ffe38a;
+        }
+        .doppler-legend .color-row { font-size: 13px; height: 18px; }
+        .legend-note { color: #cbd5e1; font-size: 12px; margin-top: 8px; }
+        .product-status {
+            margin-top: 8px;
+            color: #cbd5e1;
+            font-size: 12px;
+        }
+
         .color-bar-container { display: flex; flex-direction: column; gap: 2px; }
         .color-row { display: flex; align-items: center; font-size: 11px; height: 16px; }
         .color-box { width: 30px; height: 100%; margin-right: 10px; border-radius: 1px; }
@@ -87,15 +136,44 @@
 
     <div id="sidebar">
         <div class="widget">
-            <div class="widget-title">Reflectivity Spectrum (dBZ)</div>
-            <div class="color-bar-container">
-                <div class="color-row"><div class="color-box" style="background:#ff00ff"></div><span>&ge; 70 Extreme / Hail</span></div>
-                <div class="color-row"><div class="color-box" style="background:#ff0000"></div><span>60 - 70 Heavy Core</span></div>
-                <div class="color-row"><div class="color-box" style="background:#ff8800"></div><span>50 - 60 Heavy Rain</span></div>
-                <div class="color-row"><div class="color-box" style="background:#ffff00"></div><span>30 - 50 Mod. Rain</span></div>
-                <div class="color-row"><div class="color-box" style="background:#00cc00"></div><span>10 - 30 Light Rain</span></div>
-                <div class="color-row"><div class="color-box" style="background:#00ffff"></div><span>&lt; 10 Clear Air</span></div>
+            <div class="product-picker" id="radarProduct" role="group" aria-label="Radar product" hidden>
+                <button type="button" id="reflectivityButton" data-product="reflectivity" aria-pressed="true">Reflectivity</button>
+                <button type="button" id="velocityButton" data-product="velocity" aria-pressed="false">Velocity</button>
+                <button type="button" id="spectrumWidthButton" data-product="spectrum_width" aria-pressed="false">Spectrum Width</button>
             </div>
+            <div id="reflectivityLegend">
+                <div class="widget-title">Reflectivity Spectrum (dBZ)</div>
+                <div class="color-bar-container">
+                    <div class="color-row"><div class="color-box" style="background:#ff00ff"></div><span>&ge; 70 Extreme / Hail</span></div>
+                    <div class="color-row"><div class="color-box" style="background:#ff0000"></div><span>60 - 70 Heavy Core</span></div>
+                    <div class="color-row"><div class="color-box" style="background:#ff8800"></div><span>50 - 60 Heavy Rain</span></div>
+                    <div class="color-row"><div class="color-box" style="background:#ffff00"></div><span>30 - 50 Mod. Rain</span></div>
+                    <div class="color-row"><div class="color-box" style="background:#00cc00"></div><span>10 - 30 Light Rain</span></div>
+                    <div class="color-row"><div class="color-box" style="background:#00ffff"></div><span>&lt; 10 Clear Air</span></div>
+                </div>
+            </div>
+            <div class="doppler-legend velocity-legend" id="velocityLegend" hidden>
+                <div class="widget-title">Base Radial Velocity (m/s)</div>
+                <div class="color-bar-container">
+                    <div class="color-row"><div class="color-box" style="background:var(--inbound-fast)"></div><span>−20 or below · Toward radar</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--inbound)"></div><span>Above −20 to −5 · Toward radar</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--near-zero)"></div><span>Between −5 and +5 · Near zero</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--outbound)"></div><span>+5 to below +20 · Away from radar</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--outbound-fast)"></div><span>+20 or above · Away from radar</span></div>
+                </div>
+            </div>
+            <div class="doppler-legend spectrum-width-legend" id="spectrumWidthLegend" hidden>
+                <div class="widget-title">Spectrum Width (m/s)</div>
+                <div class="color-bar-container">
+                    <div class="color-row"><div class="color-box" style="background:var(--width-0)"></div><span>0 to below 2</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--width-2)"></div><span>2 to below 4</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--width-4)"></div><span>4 to below 6</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--width-6)"></div><span>6 to below 8</span></div>
+                    <div class="color-row"><div class="color-box" style="background:var(--width-8)"></div><span>8 or above</span></div>
+                </div>
+                <p class="legend-note">Brighter colors show more variation in radial velocity within a gate.</p>
+            </div>
+            <p class="product-status" id="productStatus" role="status" hidden></p>
         </div>
 
         <div class="widget">
@@ -149,6 +227,33 @@
         const mctx = mapCache.getContext('2d');
         let cachedMapLat = null;
         let cachedMapLon = null;
+
+        const dopplerCache = document.createElement('canvas');
+        dopplerCache.width = radarCanvas.width;
+        dopplerCache.height = radarCanvas.height;
+        const dopplerCtx = dopplerCache.getContext('2d');
+        let cachedDopplerVolume = null;
+        let cachedDopplerProduct = null;
+
+        const productPicker = document.getElementById('radarProduct');
+        const productButtons = productPicker.querySelectorAll('button');
+        const productLegends = {
+            reflectivity: document.getElementById('reflectivityLegend'),
+            velocity: document.getElementById('velocityLegend'),
+            spectrum_width: document.getElementById('spectrumWidthLegend')
+        };
+        const productStatus = document.getElementById('productStatus');
+        const velocityStyles = getComputedStyle(productLegends.velocity);
+        const velocityColors = ['inbound-fast', 'inbound', 'near-zero', 'outbound', 'outbound-fast']
+            .map(band => velocityStyles.getPropertyValue('--' + band).trim());
+        const widthStyles = getComputedStyle(productLegends.spectrum_width);
+        const widthColors = [0, 2, 4, 6, 8]
+            .map(band => widthStyles.getPropertyValue('--width-' + band).trim());
+        const dopplerProducts = {
+            velocity: {field: 'velocity_mps', color: getVelocityColor, empty: 'No radial velocity in this scan.'},
+            spectrum_width: {field: 'width_mps', color: getSpectrumWidthColor, empty: 'No spectrum width in this scan.'}
+        };
+        let selectedProduct = 'reflectivity';
 
         // offline indiana map data
         let indianaMapData  = null;
@@ -337,7 +442,36 @@
             }
         }
 
+        function updateProductPicker(data) {
+            productPicker.hidden = data?.source !== 'NEXRAD';
+            if (productPicker.hidden) selectedProduct = 'reflectivity';
+
+            for (const button of productButtons) {
+                button.setAttribute('aria-pressed', String(button.dataset.product === selectedProduct));
+            }
+            for (const [product, legend] of Object.entries(productLegends)) {
+                legend.hidden = product !== selectedProduct;
+            }
+
+            const doppler = dopplerProducts[selectedProduct];
+            productStatus.hidden = !doppler || Boolean(data[selectedProduct]?.length);
+            if (!productStatus.hidden) {
+                const status = data.error ? 'Unable to load NEXRAD data.'
+                    : data.volume_file ? doppler.empty
+                        : 'Waiting for a NEXRAD scan.';
+                if (productStatus.textContent !== status) productStatus.textContent = status;
+            }
+        }
+
+        for (const button of productButtons) {
+            button.addEventListener('click', () => {
+                selectedProduct = button.dataset.product;
+                updateProductPicker(latestData);
+            });
+        }
+
         function updateSidebar(data) {
+            updateProductPicker(data);
             document.getElementById('lblSweep').innerText = data.sweep_count;
             document.getElementById('lblAz').innerText = `${data.current_azimuth}°`;
             const latHemi = data.location.lat >= 0 ? 'N' : 'S';
@@ -446,8 +580,53 @@
             });
         }
 
+        function getVelocityColor(speed) {
+            if (speed <= -20) return velocityColors[0];
+            if (speed <= -5) return velocityColors[1];
+            if (speed < 5) return velocityColors[2];
+            if (speed < 20) return velocityColors[3];
+            return velocityColors[4];
+        }
+
+        function getSpectrumWidthColor(width) {
+            if (width < 0) return null;
+            return widthColors[Math.min(Math.floor(width / 2), widthColors.length - 1)];
+        }
+
+        function drawDopplerProduct(data, product) {
+            const gates = data[product];
+            if (!gates?.length) return;
+
+            const volume = data.volume_file || gates;
+            if (cachedDopplerVolume !== volume || cachedDopplerProduct !== product) {
+                const {field, color} = dopplerProducts[product];
+                dopplerCtx.clearRect(0, 0, dopplerCache.width, dopplerCache.height);
+                for (const gate of gates) {
+                    const {az, range} = gate;
+                    const value = gate[field];
+                    if (!Number.isFinite(value) || !Number.isFinite(az) ||
+                        !Number.isFinite(range) || range < 0 || range > MAX_RANGE_KM) continue;
+                    const fill = color(value);
+                    if (!fill) continue;
+                    const angle = (az - 90) * Math.PI / 180;
+                    const radius = range * rMax / MAX_RANGE_KM;
+                    dopplerCtx.fillStyle = fill;
+                    dopplerCtx.fillRect(cx + radius * Math.cos(angle) - 1, cy + radius * Math.sin(angle) - 1, 2, 2);
+                }
+                cachedDopplerVolume = volume;
+                cachedDopplerProduct = product;
+            }
+            ctx.drawImage(dopplerCache, 0, 0);
+        }
+
         function renderFrame() {
-            if (latestData) {
+            if (latestData && selectedProduct !== 'reflectivity') {
+                // Doppler gates are measured relative to the NEXRAD site.
+                const center = latestData.radar_location || latestData.location;
+                ctx.clearRect(0, 0, 800, 800);
+                drawOfflineMap(ctx, center.lon || -86.1336, center.lat || 40.4864, cx, cy, rMax);
+                drawDopplerProduct(latestData, selectedProduct);
+            } else if (latestData) {
                 const data = latestData;
                 const currentLon = data.location.lon || -86.1336;
                 const currentLat = data.location.lat || 40.4864;
