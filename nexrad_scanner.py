@@ -31,6 +31,7 @@ import urllib.request
 import urllib.parse
 import zlib
 from datetime import datetime, timezone, timedelta
+from statistics import median
 
 import config
 try:
@@ -247,6 +248,21 @@ def _decode_data_block(buf: bytes, msg_start: int, ptr: int):
     }
 
 
+def _msg31_vcp(buf, pointers):
+    # WSR-88D ICD Table XVII-E: the VCP number is at RVOL bytes 40–41.
+    blocks_start = 32 + 4 * len(pointers)
+    for ptr in pointers:
+        if ptr < blocks_start or ptr + 42 > len(buf) or buf[ptr:ptr + 4] != b"RVOL":
+            continue
+        size = struct.unpack_from(">H", buf, ptr + 4)[0]
+        if size < 42 or ptr + size > len(buf):
+            continue
+        vcp = struct.unpack_from(">H", buf, ptr + 40)[0]
+        if 1 <= vcp <= 767:
+            return vcp
+    return None
+
+
 def _decompress_msg31(buf: bytes, h: dict, msg_end: int) -> bytes:
     """Return a normalized uncompressed Message-31 payload."""
     if h["compression"] == 0:
@@ -306,6 +322,7 @@ def decode_level2(raw: bytes, max_range_km: float = 230.0):
                             if db:
                                 moments[db["name"]] = db
                     if moments:
+                        h["vcp"] = _msg31_vcp(normalized, h["pointers"])
                         radials.append({"header": h, "moments": moments})
             elif msg_type == 1:
                 m = _decode_message1(buf, hdr["msg_start"], msg_end)
@@ -355,7 +372,10 @@ def _decode_message1(buf: bytes, start: int, end: int):
                 "first_gate_km": first, "gate_width_km": width,
                 "values": values, "data_size": 8, "snr_db": None,
             }
-    return {"header": {"az_angle": az, "el_angle": el, "el_num": el_num, "rad_status": status},
+    # WSR-88D ICD Table III: the VCP number is at Message 1 data bytes 44–45.
+    vcp = struct.unpack_from(">H", buf, start + 44)[0]
+    return {"header": {"az_angle": az, "el_angle": el, "el_num": el_num, "rad_status": status,
+                       "date": date, "time_ms": time_ms, "vcp": vcp if 1 <= vcp <= 767 else None},
             "moments": moments}
 
 
@@ -366,7 +386,24 @@ def _strength_from_dbz(dbz):
     return max(0.0, min(1.0, dbz / 80.0))
 
 
-def _build_products(radials, max_range_km):
+def _sweep_scan(sweep, *moments):
+    """Report the first beam collection time and median measured tilt."""
+    headers = [radial["header"] for radial in sweep if any(name in radial["moments"] for name in moments)]
+    start = min(((h["date"], h["time_ms"]) for h in headers
+                 if h.get("date", 0) >= 1 and 0 <= h.get("time_ms", -1) < 86400000), default=None)
+    start_utc = None
+    if start is not None:
+        day, time_ms = start
+        # Radar day 1 is January 1, 1970. Time is milliseconds since UTC midnight.
+        start_utc = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(days=day - 1, milliseconds=time_ms)
+    angles = [h["el_angle"] for h in headers if math.isfinite(h.get("el_angle", math.nan))]
+    # Legacy Message 1 can represent negative elevations as angles above 180°.
+    tilt = median([angle - 360 if angle > 180 else angle for angle in angles]) if angles else None
+    return {"time_utc": start_utc.isoformat() if start_utc else None,
+            "tilt_deg": round(tilt, 2) if tilt is not None else None}
+
+
+def _build_products(radials, max_range_km, *, sweep_scans=None):
     if not radials:
         return [], [], [], [], None, None
     # Prefer the lowest elevation cut for the main PPI. This mirrors what a
@@ -435,6 +472,12 @@ def _build_products(radials, max_range_km):
                         break
                     dual.append({"type": key, "az": round(az, 2), "range": round(rng, 3), "value": round(v, 3)})
 
+    if sweep_scans is not None:
+        sweep_scans.update(
+            reflectivity=_sweep_scan(sweep, "REF", "REFH"),
+            velocity=_sweep_scan(sweep, "VEL"),
+            spectrum_width=_sweep_scan(sweep, "SW"),
+        )
     return returns, velocity, spectrum, dual, chosen_num, sweep
 
 
@@ -544,7 +587,9 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
             else:
                 raw = _http(url)
                 radials = decode_level2(raw, max_range_km)
-                returns, velocity, spectrum, dual, el_num, sweep = _build_products(radials, max_range_km)
+                sweep_scans = {}
+                returns, velocity, spectrum, dual, el_num, sweep = _build_products(
+                    radials, max_range_km, sweep_scans=sweep_scans)
                 if not sweep:
                     raise RuntimeError("NEXRAD volume contained no decodable Message 31/1 radial sweep")
 
@@ -575,6 +620,10 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
                     "spectrum_width": spectrum,
                     "dual_pol": dual,
                     "volume_file": name,
+                    "radar_scan": {
+                        "vcp": next((r["header"]["vcp"] for r in radials if r["header"].get("vcp")), None),
+                        "products": sweep_scans,
+                    },
                     "last_scan_utc": datetime.now(timezone.utc).isoformat(),
                     "volume_age_sec": 0.0,
                     "current_azimuth": sweep[-1]["header"].get("az_angle", 0.0),
