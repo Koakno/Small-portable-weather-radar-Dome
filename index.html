@@ -486,7 +486,6 @@
                 const data = latestData;
                 const currentLon = data.location.lon || -86.1336;
                 const currentLat = data.location.lat || 40.4864;
-                const colorFromStrength = data.source === 'NEXRAD' ? getNexradReflectivityColor : getColorFromStrength;
 
                 ctx.clearRect(0, 0, 800, 800);
                 drawOfflineMap(ctx, currentLon, currentLat, cx, cy, rMax);
@@ -494,7 +493,8 @@
                 data.returns.forEach(pt => {
                     let angleRad       = (pt[0] - 90) * Math.PI / 180.0;
                     let distancePixels = (pt[1] / MAX_RANGE_KM) * rMax;
-                    ctx.fillStyle = colorFromStrength(pt[2]);
+                    ctx.fillStyle = data.source === 'NEXRAD'
+                        ? getNexradReflectivityColor(pt[2]) : getColorFromStrength(pt[2]);
                     ctx.beginPath();
                     ctx.arc(
                         cx + distancePixels * Math.cos(angleRad),
