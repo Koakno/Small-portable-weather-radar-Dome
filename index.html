@@ -98,7 +98,7 @@
             </div>
         </div>
 
-        <div class="widget">
+        <div class="widget" id="scanControlStream">
             <div class="widget-title">Scan Control Stream</div>
             <div class="metric-row"><span>Sweep Count:</span><span class="metric-val" id="lblSweep">-</span></div>
             <div class="metric-row"><span>Dish Azimuth:</span><span class="metric-val" id="lblAz">-</span></div>
@@ -108,6 +108,13 @@
             <div class="metric-row"><span>Scan Mode:</span><span class="metric-val" id="lblScanMode">-</span></div>
             <div class="metric-row"><span>Speed:</span><span class="metric-val" id="lblSpeed">-</span></div>
             <div class="metric-row"><span>Radar Radius:</span><span class="metric-val">{{ max_range }} km</span></div>
+        </div>
+
+        <div class="widget" id="radarScan" hidden>
+            <div class="widget-title">Radar Scan</div>
+            <div class="metric-row"><span>Scan time (UTC)</span><span class="metric-val" id="lblScanTime">—</span></div>
+            <div class="metric-row"><span>Measured tilt</span><span class="metric-val" id="lblScanTilt">—</span></div>
+            <div class="metric-row"><abbr title="Volume Coverage Pattern">VCP</abbr><span class="metric-val" id="lblVcp">—</span></div>
         </div>
 
         <div class="widget">
@@ -383,6 +390,25 @@
             data.alerts.forEach(a => {
                 alertBox.innerHTML += `<div class="alert-item ${a.type}"><strong>[${a.type}]</strong> ${a.msg} (Az: ${a.az}, Rng: ${a.range})</div>`;
             });
+            updateRadarScan(data);
+        }
+
+        function updateRadarScan(data) {
+            const showRadarScan = data.source === 'NEXRAD';
+            document.getElementById('scanControlStream').hidden = showRadarScan;
+            document.getElementById('radarScan').hidden = !showRadarScan;
+            if (!showRadarScan) return;
+
+            const product = document.querySelector('#radarProduct button[aria-pressed="true"]')?.dataset.product ?? 'reflectivity';
+            const scan = data.radar_scan?.products?.[product];
+            const time = Date.parse(scan?.time_utc);
+            document.getElementById('lblScanTime').textContent = Number.isFinite(time)
+                ? new Date(time).toISOString().slice(0, 19).replace('T', ' ')
+                : '—';
+            document.getElementById('lblScanTilt').textContent = Number.isFinite(scan?.tilt_deg)
+                ? `${scan.tilt_deg.toFixed(2)}°`
+                : '—';
+            document.getElementById('lblVcp').textContent = data.radar_scan?.vcp ?? '—';
         }
 
         // projected storm track cone -- wedge + waypoint dots, using
@@ -480,6 +506,10 @@
             }
             requestAnimationFrame(renderFrame);
         }
+
+        document.getElementById('radarProduct')?.addEventListener('click', () => {
+            if (latestData) updateRadarScan(latestData);
+        });
 
         drawRadarScopeGrid();
         setInterval(fetchTelemetry, 200);

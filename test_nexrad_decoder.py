@@ -3,6 +3,37 @@
 import struct
 import nexrad_scanner as n
 
+
+def check_scan_metadata():
+    ptr = 44
+    block = bytearray(ptr + 52)
+    struct.pack_into('>4sH', block, ptr, b'RVOL', 52)
+    struct.pack_into('>H', block, ptr + 40, 35)
+    assert n._msg31_vcp(block, [ptr]) == 35
+    assert n._msg31_vcp(block[:-1], [ptr]) is None
+    struct.pack_into('>H', block, ptr + 40, 768)
+    assert n._msg31_vcp(block, [ptr]) is None
+
+    legacy = bytearray(n.AR2_BLOCKSIZE)
+    struct.pack_into('>IH', legacy, 0, 12345, 100)
+    struct.pack_into('>H', legacy, 44, 112)
+    header = n._decode_message1(legacy, 0, len(legacy))['header']
+    assert (header['date'], header['time_ms'], header['vcp']) == (100, 12345, 112)
+
+    sweep = [
+        {'header': {'date': 2, 'time_ms': 200, 'el_angle': -0.3}, 'moments': {'REF': {}}},
+        {'header': {'date': 1, 'time_ms': 86399900, 'el_angle': 359.5}, 'moments': {'REFH': {}}},
+        {'header': {'date': 1, 'time_ms': 100, 'el_angle': 3.0}, 'moments': {'VEL': {}}},
+    ]
+    assert n._sweep_scan(sweep, 'REF', 'REFH') == {
+        'time_utc': '1970-01-01T23:59:59.900000+00:00', 'tilt_deg': -0.4,
+    }
+    assert n._sweep_scan(sweep, 'SW') == {'time_utc': None, 'tilt_deg': None}
+
+
+check_scan_metadata()
+
+
 def make(az, ref_values, vel_values):
     hdr = struct.pack('>4sIHHfBxHBBBBfBBH', b'KIND', 12345, 100, 1, az, 0, 0, 1, 0, 1, 0, 0.5, 0, 0, 5)
     ref = struct.pack('>4sIHHHHhBBff', b'DREF', 0, len(ref_values), 1000, 250, 0, 0, 0, 8, 2.0, 66.0) + bytes(ref_values)
