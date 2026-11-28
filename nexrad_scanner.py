@@ -31,6 +31,7 @@ import urllib.request
 import urllib.parse
 import zlib
 from datetime import datetime, timezone, timedelta
+from statistics import median
 
 import config
 try:
@@ -366,9 +367,25 @@ def _strength_from_dbz(dbz):
     return max(0.0, min(1.0, dbz / 80.0))
 
 
+def _doppler_gates(sweep, moment, value_key, max_range_km):
+    gates = []
+    for radial in sweep:
+        block = radial["moments"].get(moment)
+        if not block:
+            continue
+        az = round(float(radial["header"].get("az_angle", 0.0)) % 360.0, 2)
+        for i, value in enumerate(block["values"]):
+            rng = block["first_gate_km"] + i * block["gate_width_km"]
+            if rng > max_range_km:
+                break
+            if value is not None:
+                gates.append({"az": az, "range": round(rng, 3), value_key: round(value, 2)})
+    return gates
+
+
 def _build_products(radials, max_range_km):
     if not radials:
-        return [], [], [], [], None, None
+        return [], [], [], [], None, None, []
     # Prefer the lowest elevation cut for the main PPI. This mirrors what a
     # chase-oriented display normally wants for a near-surface overview.
     cuts = {}
@@ -376,22 +393,40 @@ def _build_products(radials, max_range_km):
         eln = r["header"].get("el_num", 1)
         cuts.setdefault(eln, []).append(r)
     chosen_num = min(cuts)
-    sweep = sorted(cuts[chosen_num], key=lambda r: r["header"].get("az_angle", 0.0))
-    if not sweep:
-        return [], [], [], [], None, None
+
+    # Split cuts are consecutive sweeps at the same nominal tilt. Their
+    # measured angles can differ slightly. Stop at a gap or a new tilt so
+    # a later supplemental low-level scan cannot supply the Doppler data.
+    def cut_angle(cut):
+        return median(radial["header"]["el_angle"] for radial in cut)
+
+    matching_cuts = [cuts[chosen_num]]
+    base_angle = cut_angle(matching_cuts[0])
+    cut_num = chosen_num + 1
+    while cut_num in cuts and abs(cut_angle(cuts[cut_num]) - base_angle) <= 0.1:
+        matching_cuts.append(cuts[cut_num])
+        cut_num += 1
+
+    def ordered(cut):
+        return sorted(cut, key=lambda r: r["header"].get("az_angle", 0.0))
+
+    def sweep_for(moment):
+        for cut in matching_cuts:
+            if any(moment in radial["moments"] for radial in cut):
+                return ordered(cut)
+        return []
+
+    sweep = ordered(matching_cuts[0])
+    velocity_sweep = sweep_for("VEL")
+    spectrum_sweep = sweep_for("SW")
 
     returns = []
-    velocity = []
-    spectrum = []
     dual = []
-    max_dbz = -999.0
 
     for r in sweep:
         h = r["header"]
         az = float(h.get("az_angle", 0.0)) % 360.0
         ref = r["moments"].get("REF") or r["moments"].get("REFH")
-        vel = r["moments"].get("VEL")
-        sw = r["moments"].get("SW")
         if ref:
             for i, dbz in enumerate(ref["values"]):
                 if dbz is None:
@@ -399,30 +434,9 @@ def _build_products(radials, max_range_km):
                 rng = ref["first_gate_km"] + i * ref["gate_width_km"]
                 if rng > max_range_km:
                     break
-                max_dbz = max(max_dbz, dbz)
                 strength = _strength_from_dbz(dbz)
                 if strength >= config.SIGNAL_THRESHOLD:
                     returns.append([round(az, 2), round(rng, 3), round(strength, 3)])
-
-        if vel:
-            vals = []
-            for i, v in enumerate(vel["values"]):
-                if v is None:
-                    continue
-                rng = vel["first_gate_km"] + i * vel["gate_width_km"]
-                if rng > max_range_km:
-                    break
-                vals.append({"az": round(az, 2), "range": round(rng, 3), "velocity_mps": round(v, 2)})
-            velocity.extend(vals)
-
-        if sw:
-            for i, v in enumerate(sw["values"]):
-                if v is None:
-                    continue
-                rng = sw["first_gate_km"] + i * sw["gate_width_km"]
-                if rng > max_range_km:
-                    break
-                spectrum.append({"az": round(az, 2), "range": round(rng, 3), "width_mps": round(v, 2)})
 
         for key in ("ZDR", "RHO", "PHI"):
             db = r["moments"].get(key)
@@ -435,7 +449,9 @@ def _build_products(radials, max_range_km):
                         break
                     dual.append({"type": key, "az": round(az, 2), "range": round(rng, 3), "value": round(v, 3)})
 
-    return returns, velocity, spectrum, dual, chosen_num, sweep
+    velocity = _doppler_gates(velocity_sweep, "VEL", "velocity_mps", max_range_km)
+    spectrum = _doppler_gates(spectrum_sweep, "SW", "width_mps", max_range_km)
+    return returns, velocity, spectrum, dual, chosen_num, sweep, velocity_sweep
 
 
 def _rotation_alert(sweep, threshold):
@@ -544,7 +560,7 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
             else:
                 raw = _http(url)
                 radials = decode_level2(raw, max_range_km)
-                returns, velocity, spectrum, dual, el_num, sweep = _build_products(radials, max_range_km)
+                returns, velocity, spectrum, dual, el_num, sweep, velocity_sweep = _build_products(radials, max_range_km)
                 if not sweep:
                     raise RuntimeError("NEXRAD volume contained no decodable Message 31/1 radial sweep")
 
@@ -564,7 +580,7 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
                     if strongest[2] >= 0.75:
                         alerts.append({"type": "DANGER", "msg": "Very strong NEXRAD echo",
                                         "range": f"{strongest[1]:.1f} km", "az": f"{strongest[0]:.0f}°"})
-                rot = _rotation_alert(sweep, getattr(config, "DOPPLER_COUPLET_THRESHOLD_MPS", 15.0))
+                rot = _rotation_alert(velocity_sweep, getattr(config, "DOPPLER_COUPLET_THRESHOLD_MPS", 15.0))
                 if rot:
                     alerts.insert(0, rot)
 
@@ -580,6 +596,7 @@ def _nexrad_worker_loop(site, poll_seconds, max_range_km, out_queue, stop_event)
                     "current_azimuth": sweep[-1]["header"].get("az_angle", 0.0),
                     "selected_elevation_number": el_num,
                     "selected_elevation_angle": round(sweep[0]["header"].get("el_angle", 0.0), 2),
+                    "velocity_elevation_number": velocity_sweep[0]["header"]["el_num"] if velocity_sweep else None,
                     "max_dbz": max_dbz,
                     "alerts": alerts,
                     "status": f"NEXRAD {site} LIVE",
@@ -644,6 +661,7 @@ class NexradScanner(threading.Thread):
             "volume_age_sec": None,
             "selected_elevation_number": None,
             "selected_elevation_angle": None,
+            "velocity_elevation_number": None,
             "max_dbz": None,
             "storm_track": {"heading_deg": None, "compass": None, "speed_kmh": None, "speed_mph": None, "projection": []},
         }
