@@ -177,7 +177,7 @@ The HackRF has two SMA connectors, and people commonly misidentify them:
 ### Architecture (what's actually in this repo)
 
 ```
-portable_radar/
+Small-portable-weather-radar-Dome/
 |-- run.py                        Entry point, elevation prompt, launches stack
 |-- config.py                     All settings in one place
 |-- app.py                        Flask web server, /api/telemetry endpoint
@@ -221,7 +221,7 @@ pip install pyadi-iio
 
 # Clone this repo
 git clone https://github.com/Koakno/Small-portable-weather-radar-Dome
-cd Small-portable-weather-radar-Dome/portable_radar
+cd Small-portable-weather-radar-Dome
 
 # Optimize map files (run once before first use, or again if you swap in
 # new/different map data -- safe to re-run, it's a no-op on files it's
