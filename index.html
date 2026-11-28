@@ -81,8 +81,8 @@
 <body>
 
     <div id="radar-container">
-        <canvas id="gridCanvas" width="800" height="800"></canvas>
         <canvas id="radarCanvas" width="800" height="800"></canvas>
+        <canvas id="gridCanvas" width="800" height="800"></canvas>
     </div>
 
     <div id="sidebar">
@@ -124,7 +124,7 @@
 
         <div class="widget">
             <div class="widget-title">Hardware Status Matrix</div>
-            <div class="metric-row"><span>SDR / Transceiver:</span><span id="statSDR">-</span></div>
+            <div class="metric-row"><span id="lblRadarSource">SDR / Transceiver:</span><span id="statSDR">-</span></div>
             <div class="metric-row"><span>Dish Servo Serial:</span><span id="statMotor">-</span></div>
             <div class="metric-row"><span>USB GPS Receiver:</span><span id="statGPS">-</span></div>
         </div>
@@ -170,19 +170,32 @@
             gctx.clearRect(0, 0, 800, 800);
             gctx.strokeStyle = "rgba(35, 41, 54, 0.6)";
             gctx.lineWidth = 1;
-
-            for (let i = 1; i <= 4; i++) {
-                let radius = (rMax / 4) * i;
-                gctx.beginPath();
-                gctx.arc(cx, cy, radius, 0, 2 * Math.PI);
-                gctx.stroke();
-                gctx.fillStyle = "#4a5568";
-                gctx.font = "10px monospace";
-                gctx.fillText(`${i * 5}km`, cx + radius - 35, cy - 6);
-            }
-
             gctx.beginPath(); gctx.moveTo(cx, cy - rMax); gctx.lineTo(cx, cy + rMax); gctx.stroke();
             gctx.beginPath(); gctx.moveTo(cx - rMax, cy); gctx.lineTo(cx + rMax, cy); gctx.stroke();
+
+            gctx.font = "14px monospace";
+            gctx.textAlign = "right";
+            gctx.fillStyle = "#cbd5e1";
+            for (let i = 1; i <= 4; i++) {
+                const radius = (rMax / 4) * i;
+                const rangeKm = Number((MAX_RANGE_KM * i / 4).toFixed(2));
+                gctx.beginPath();
+                gctx.arc(cx, cy, radius, 0, 2 * Math.PI);
+                gctx.setLineDash([5, 5]);
+                gctx.strokeStyle = "#0a0a0c";
+                gctx.lineWidth = 3;
+                gctx.stroke();
+                gctx.strokeStyle = "rgba(157, 184, 219, 0.8)";
+                gctx.lineWidth = 1.5;
+                gctx.stroke();
+
+                const label = `${rangeKm} km`;
+                gctx.setLineDash([]);
+                gctx.strokeStyle = "#0a0a0c";
+                gctx.lineWidth = 3;
+                gctx.strokeText(label, cx + radius - 5, cy - 6);
+                gctx.fillText(label, cx + radius - 5, cy - 6);
+            }
         }
 
         function getColorFromStrength(val) {
@@ -191,6 +204,17 @@
             if (val > 0.45) return '#ff8800';
             if (val > 0.30) return '#ffff00';
             if (val > 0.15) return '#00cc00';
+            return '#00ffff';
+        }
+
+        function getNexradReflectivityColor(strength) {
+            // The NEXRAD backend encodes reflectivity as dBZ / 80 in telemetry.
+            const dbz = strength * 80;
+            if (dbz >= 70) return '#ff00ff';
+            if (dbz >= 60) return '#ff0000';
+            if (dbz >= 50) return '#ff8800';
+            if (dbz >= 30) return '#ffff00';
+            if (dbz >= 10) return '#00cc00';
             return '#00ffff';
         }
 
@@ -371,7 +395,18 @@
             document.getElementById('lblSpeed').innerText =
                 data.speed_mph !== undefined ? `${data.speed_mph.toFixed(1)} mph` : "-";
 
-            document.getElementById('statSDR').innerHTML   = data.system.sdr ? `<span class="status-on">✔ ONLINE (${(data.system.sdr_backend || '').toUpperCase()})</span>`  : '<span class="status-off">✖ SIM MODE</span>';
+            const isNexrad = data.source === 'NEXRAD';
+            document.getElementById('lblRadarSource').textContent = isNexrad ? 'Radar Source:' : 'SDR / Transceiver:';
+            const radarSource = document.getElementById('statSDR');
+            if (isNexrad) {
+                radarSource.className = 'metric-val';
+                radarSource.textContent = data.radar_site ? `NEXRAD (${data.radar_site})` : 'NEXRAD';
+            } else {
+                radarSource.className = data.system.sdr ? 'status-on' : 'status-off';
+                radarSource.textContent = data.system.sdr
+                    ? `✔ ONLINE (${(data.system.sdr_backend || '').toUpperCase()})`
+                    : '✖ SIM MODE';
+            }
             document.getElementById('statMotor').innerHTML = data.system.motor  ? '<span class="status-on">✔ ACTIVE</span>'  : '<span class="status-off">✖ OFFLINE</span>';
             document.getElementById('statGPS').innerHTML   = data.system.gps    ? '<span class="status-on">✔ LOCKED</span>'  : '<span class="status-off">✖ NO FIX / MAN</span>';
 
@@ -451,6 +486,7 @@
                 const data = latestData;
                 const currentLon = data.location.lon || -86.1336;
                 const currentLat = data.location.lat || 40.4864;
+                const colorFromStrength = data.source === 'NEXRAD' ? getNexradReflectivityColor : getColorFromStrength;
 
                 ctx.clearRect(0, 0, 800, 800);
                 drawOfflineMap(ctx, currentLon, currentLat, cx, cy, rMax);
@@ -458,7 +494,7 @@
                 data.returns.forEach(pt => {
                     let angleRad       = (pt[0] - 90) * Math.PI / 180.0;
                     let distancePixels = (pt[1] / MAX_RANGE_KM) * rMax;
-                    ctx.fillStyle = getColorFromStrength(pt[2]);
+                    ctx.fillStyle = colorFromStrength(pt[2]);
                     ctx.beginPath();
                     ctx.arc(
                         cx + distancePixels * Math.cos(angleRad),
