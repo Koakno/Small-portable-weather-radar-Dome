@@ -122,11 +122,16 @@
             <div class="metric-row"><span>Altitude:</span><span class="metric-val" id="lblAlt">-</span></div>
         </div>
 
-        <div class="widget">
+        <div class="widget" id="hardwareStatus">
             <div class="widget-title">Hardware Status Matrix</div>
             <div class="metric-row"><span>SDR / Transceiver:</span><span id="statSDR">-</span></div>
             <div class="metric-row"><span>Dish Servo Serial:</span><span id="statMotor">-</span></div>
             <div class="metric-row"><span>USB GPS Receiver:</span><span id="statGPS">-</span></div>
+        </div>
+
+        <div class="widget" id="nexradRadarSource" hidden>
+            <div class="widget-title">Radar Source</div>
+            <div class="metric-val" id="nexradSource"></div>
         </div>
     </div>
 
@@ -374,6 +379,14 @@
             document.getElementById('statSDR').innerHTML   = data.system.sdr ? `<span class="status-on">✔ ONLINE (${(data.system.sdr_backend || '').toUpperCase()})</span>`  : '<span class="status-off">✖ SIM MODE</span>';
             document.getElementById('statMotor').innerHTML = data.system.motor  ? '<span class="status-on">✔ ACTIVE</span>'  : '<span class="status-off">✖ OFFLINE</span>';
             document.getElementById('statGPS').innerHTML   = data.system.gps    ? '<span class="status-on">✔ LOCKED</span>'  : '<span class="status-off">✖ NO FIX / MAN</span>';
+
+            const showRadarSource = data.source === 'NEXRAD';
+            document.getElementById('hardwareStatus').hidden = showRadarSource;
+            document.getElementById('nexradRadarSource').hidden = !showRadarSource;
+            if (showRadarSource) {
+                document.getElementById('nexradSource').textContent =
+                    data.radar_site ? `NEXRAD (${data.radar_site})` : 'NEXRAD';
+            }
 
             const alertBox = document.getElementById('alertBox');
             alertBox.innerHTML = "";
