@@ -62,14 +62,13 @@ the fallback is fine; for anything served over a Cloudflare Tunnel, ngrok,
 or similar, install waitress.
 
 
-## Observer-centered NEXRAD map
+## NEXRAD map center
 
-NEXRAD data remains geographically anchored to the remote radar site while the
-canvas is centered on the observer. Set `MAP_CENTER_MODE = "manual"` to use
-`MANUAL_LAT/MANUAL_LON`, or `MAP_CENTER_MODE = "gps"` to follow the USB GPS
-with the manual coordinates as the no-fix fallback.
+Set `MAP_CENTER_MODE = "manual"` to use `MANUAL_LAT/MANUAL_LON` for the reflectivity view, or `MAP_CENTER_MODE = "gps"` to use the USB GPS with the manual coordinates as the no-fix fallback. With the NEXRAD product selector, velocity and spectrum width use the radar site when its coordinates are known.
+
+Set `MAP_CENTER_MODE = "radar"` for a radar-only view. All available NEXRAD products center on the radar site in this mode or whenever observer coordinates are unavailable. The radar coordinates come from the Level-II volume, with a bundled [NOAA NCEI station directory](https://www.ncei.noaa.gov/access/homr/file/nexrad-stations.txt) as a latitude and longitude fallback.
 
 `NEXRAD_MAX_RANGE_KM` controls how much radar data is decoded.
 `NEXRAD_VIEW_RANGE_KM` controls only the on-screen map radius; changing it does
 not change azimuths, ranges, radar-site coordinates, or decoded weather data.
-The UI marks the observer at the center and the NEXRAD site separately.
+The Coordinates panel labels the observer and the NEXRAD site separately.
